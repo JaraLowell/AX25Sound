@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const WATERFALL_ROWS: usize = 140;
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if !args.is_empty() {
@@ -50,7 +52,7 @@ fn main() -> Result<()> {
     let path = settings_path()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1160.0, 780.0])
+            .with_inner_size([993.0, 634.0])
             .with_min_inner_size([900.0, 620.0]),
         ..Default::default()
     };
@@ -95,10 +97,10 @@ impl ModemApp {
             devices: audio::Devices::default(),
             monitor,
             engine: None,
-            waterfall: vec![Color32::BLACK; SPECTRUM_BINS * 220],
+            waterfall: vec![Color32::BLACK; SPECTRUM_BINS * WATERFALL_ROWS],
             texture: None,
             spectrum_sequence: 0,
-            waterfall_floor: -80.0,
+            waterfall_floor: -65.0,
             error,
         };
         app.refresh_devices();
@@ -186,7 +188,7 @@ impl ModemApp {
                     Color32::GRAY
                 }),
             );
-            let (dcd_color, dcd_label) = if !running || state.input_level.is_none() {
+            let (dcd_color, dcd_label) = if !running || !state.dcd_valid {
                 (Color32::DARK_GRAY, "DCD --")
             } else if state.busy {
                 (Color32::LIGHT_RED, "DCD BUSY")
@@ -200,7 +202,7 @@ impl ModemApp {
             })
             .response
             .on_hover_text(
-                "Audio-level carrier sense using Busy threshold and a 200 ms hold. CLEAR does not guarantee a safe or immediate transmission; RX-only, TX, persistence and KISS full-duplex also affect transmission.",
+                "Packet-tone and symbol-timing carrier sense, independent of successful decoding. BUSY holds for 200 ms. DCD -- means unavailable (including half-duplex TX); missing/stale RX audio defers half-duplex TX. CLEAR is not permission to transmit: listen first. KISS full-duplex bypasses carrier sensing.",
             );
             ui.separator();
             ui.label("KISS TCP 127.0.0.1:8001 | port 0");
@@ -253,8 +255,6 @@ impl ModemApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("TX level");
                     ui.add(egui::Slider::new(&mut self.settings.tx_level, 0.0..=1.0).fixed_decimals(2));
-                    ui.label("Busy threshold");
-                    ui.add(egui::Slider::new(&mut self.settings.squelch_db, -90.0..=0.0).suffix(" dBFS"));
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("TX delay");
@@ -288,58 +288,80 @@ impl ModemApp {
     }
 
     fn waterfall(&mut self, ui: &mut egui::Ui, state: &Monitor) {
-        ui.horizontal(|ui| {
-            ui.label("INPUT SPECTRUM / WATERFALL");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("INPUT WATERFALL");
             ui.separator();
             let (level_text, level_color) = match state.input_level {
-                Some(InputLevel::Low) if state.running => ("LOW", Color32::LIGHT_RED),
+                Some(InputLevel::Low) if state.running => ("LO", Color32::LIGHT_RED),
                 Some(InputLevel::Ok) if state.running => ("OK", Color32::LIGHT_GREEN),
                 Some(InputLevel::High) if state.running => ("HIGH", Color32::LIGHT_RED),
                 _ => ("--", Color32::GRAY),
             };
             if state.running && state.input_level.is_some() {
-                ui.label(format!("{:.0} dBFS", state.input_db));
+                ui.label(format!("Avg {:.0} / Peak {:.1} dBFS", state.input_db, state.input_peak_db));
             } else {
-                ui.label("-- dBFS");
+                ui.label("Avg -- / Peak -- dBFS");
             }
-            ui.colored_label(level_color, format!("Input {level_text}"))
+            let level_width = ui.painter().layout_no_wrap(
+                "Input HIGH".to_owned(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                level_color,
+            ).size().x;
+            ui.add_sized(
+                [level_width, 0.0],
+                egui::Label::new(RichText::new(format!("Input {level_text}")).color(level_color))
+                    .halign(egui::Align::Min)
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            )
                 .on_hover_text(
-                    "LOW: average below -45 dBFS (including squelched silence). HIGH: a peak reached -3 dBFS, held for 1 second. OK only indicates level, not signal quality or freedom from upstream distortion. Static counts too.",
+                    "LO: average below -45 dBFS (including squelched silence). HIGH: a peak reached -0.5 dBFS. Peak shows the maximum over the last second. OK only indicates level, not signal quality or freedom from upstream distortion. Static counts too.",
                 );
             if self.settings.speed == Speed::Hf300 {
                 ui.label(format!("AFSK offset {:+.0} Hz", state.tone_offset_hz));
             }
             ui.label("Floor");
             ui.add(egui::Slider::new(&mut self.waterfall_floor, -100.0..=-30.0).suffix(" dB"));
+            if ui.checkbox(&mut self.settings.rx_bandpass, "RX band-pass")
+                .on_hover_text(
+                    "Live decoder-only filter: 500-3000 Hz at 1200 baud, 1200-2200 Hz at 300 baud. Raw levels, DCD, waterfall and speaker audio are unchanged. Switching resets receive synchronization; compare between packets.",
+                )
+                .changed()
+            {
+                self.monitor.lock().expect("monitor poisoned").rx_bandpass =
+                    self.settings.rx_bandpass;
+            }
+            ui.label("DCD threshold");
+            let slider_size = Vec2::new(
+                ui.spacing().slider_width * 1.5 + ui.spacing().interact_size.x + ui.spacing().item_spacing.x,
+                ui.spacing().interact_size.y,
+            );
+            if ui.allocate_ui(slider_size, |ui| {
+                ui.spacing_mut().slider_width *= 1.5;
+                ui.add(
+                    egui::Slider::new(&mut self.settings.dcd_threshold, 5..=95)
+                        .step_by(1.0)
+                        .fixed_decimals(0)
+                        .suffix("%"),
+                )
+                .on_hover_text(
+                    "Live tone/timing quality threshold (default 30%). Lower is more sensitive; higher rejects more activity. Not dBFS, SNR, or UZ7HO's scale. Adjust in 1% steps with Left/Right while focused, or edit the number. Check that hiss stays CLEAR and actual packets show BUSY. Does not gate decoding; Floor only changes colours.",
+                )
+            }).inner.changed()
+            {
+                self.monitor.lock().expect("monitor poisoned").dcd_threshold =
+                    self.settings.dcd_threshold;
+            }
+            ui.label(if state.running && state.dcd_valid {
+                format!("DCD quality {:.0}%", state.dcd_quality)
+            } else {
+                "DCD quality --".to_owned()
+            }).on_hover_text("Recent peak packet-tone coherence and symbol-timing score, not decode probability. A damaged packet can assert DCD without decoding. The BUSY light includes a 200 ms hold.");
             ui.label("Newest at top");
         });
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 90.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 12.0), egui::Sense::hover());
         ui.painter()
             .rect_filled(rect, 0.0, Color32::from_rgb(8, 14, 23));
-        for db in [-80.0, -60.0, -40.0, -20.0] {
-            let y = rect.bottom() - (db + 100.0) / 100.0 * rect.height();
-            ui.painter().hline(
-                rect.x_range(),
-                y,
-                Stroke::new(0.5_f32, Color32::from_gray(40)),
-            );
-        }
-        let points: Vec<_> = state
-            .spectrum
-            .iter()
-            .enumerate()
-            .map(|(i, db)| {
-                egui::pos2(
-                    rect.left() + i as f32 / SPECTRUM_BINS as f32 * rect.width(),
-                    rect.bottom() - ((db + 100.0) / 100.0).clamp(0.0, 1.0) * rect.height(),
-                )
-            })
-            .collect();
-        ui.painter().add(egui::Shape::line(
-            points,
-            Stroke::new(1.0_f32, Color32::from_rgb(80, 210, 225)),
-        ));
         let tone_offset = if self.settings.speed == Speed::Hf300 {
             state.tone_offset_hz
         } else {
@@ -365,7 +387,7 @@ impl ModemApp {
             }
             self.spectrum_sequence = state.spectrum_sequence;
             let image = egui::ColorImage {
-                size: [SPECTRUM_BINS, 220],
+                size: [SPECTRUM_BINS, WATERFALL_ROWS],
                 pixels: self.waterfall.clone(),
             };
             if let Some(texture) = &mut self.texture {
@@ -378,7 +400,7 @@ impl ModemApp {
                 ));
             }
         }
-        let height = ui.available_height().max(80.0) - 25.0;
+        let height = WATERFALL_ROWS as f32;
         if let Some(texture) = &self.texture {
             ui.add(
                 egui::Image::new(texture)
@@ -429,15 +451,6 @@ impl eframe::App for ModemApp {
         }
         let before = self.settings.clone();
         egui::TopBottomPanel::top("controls").show(ctx, |ui| self.controls(ui, &state));
-        if before != self.settings && !self.load_failed {
-            self.dirty_since = Some(Instant::now());
-        }
-        if self
-            .dirty_since
-            .is_some_and(|time| time.elapsed() >= Duration::from_secs(1))
-        {
-            self.save();
-        }
         egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(Color32::from_rgb(240, 180, 60), "AX.25 + IL2P/CRC");
@@ -451,57 +464,65 @@ impl eframe::App for ModemApp {
                 .on_hover_text(self.path.display().to_string());
             });
         });
-        egui::TopBottomPanel::bottom("log")
-            .resizable(true)
-            .default_height(155.0)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(
-                        if state.transmitting {
-                            Color32::LIGHT_RED
-                        } else {
-                            Color32::GRAY
-                        },
-                        if state.transmitting {
-                            "TX ACTIVE"
-                        } else {
-                            "TX idle"
-                        },
-                    );
-                    ui.label(if !state.running || state.input_level.is_none() {
-                        "Channel unknown"
-                    } else if state.busy {
-                        "Channel BUSY"
+        egui::TopBottomPanel::top("waterfall")
+            .default_height(240.0)
+            .show(ctx, |ui| self.waterfall(ui, &state));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    if state.transmitting {
+                        Color32::LIGHT_RED
                     } else {
-                        "Channel clear"
-                    });
-                    ui.separator();
-                    ui.label(format!(
-                        "RX {} | TX {} | Bad FCS {} | AX.25 repaired {} | Queue {} | KISS clients {}",
-                        state.rx_frames,
-                        state.tx_frames,
-                        state.bad_fcs,
-                        state.repaired_frames,
-                        state.queued,
-                        state.clients
-                    ));
-                    ui.label(format!(
-                        "IL2P {} | FEC recovered {} ({} symbols) | Rejected IL2P {}",
-                        state.il2p_frames,
-                        state.corrected_frames,
-                        state.corrected_symbols,
-                        state.rejected_il2p
-                    ));
+                        Color32::GRAY
+                    },
+                    if state.transmitting {
+                        "TX ACTIVE"
+                    } else {
+                        "TX idle"
+                    },
+                );
+                ui.label(if !state.running || state.input_level.is_none() {
+                    "Channel unknown"
+                } else if state.busy {
+                    "Channel BUSY"
+                } else {
+                    "Channel clear"
                 });
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for message in &state.log {
-                            ui.monospace(message);
-                        }
-                    });
+                ui.separator();
+                ui.label(format!(
+                    "RX {} | TX {} | Bad FCS {} | AX.25 repaired {} | Queue {} | KISS clients {}",
+                    state.rx_frames,
+                    state.tx_frames,
+                    state.bad_fcs,
+                    state.repaired_frames,
+                    state.queued,
+                    state.clients
+                ));
+                ui.label(format!(
+                    "IL2P {} | FEC recovered {} ({} symbols) | Rejected IL2P {}",
+                    state.il2p_frames,
+                    state.corrected_frames,
+                    state.corrected_symbols,
+                    state.rejected_il2p
+                ));
             });
-        egui::CentralPanel::default().show(ctx, |ui| self.waterfall(ui, &state));
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for message in &state.log {
+                        ui.monospace(message);
+                    }
+                });
+        });
+        if before != self.settings && !self.load_failed {
+            self.dirty_since = Some(Instant::now());
+        }
+        if self
+            .dirty_since
+            .is_some_and(|time| time.elapsed() >= Duration::from_secs(1))
+        {
+            self.save();
+        }
         ctx.request_repaint_after(Duration::from_millis(SPECTRUM_UPDATE_MS));
     }
 
@@ -552,16 +573,13 @@ fn waterfall_color(level: f32) -> Color32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn waterfall_fills_the_frequency_axis_at_different_panel_heights() {
-        let ctx = egui::Context::default();
+    fn test_app(ctx: &egui::Context) -> ModemApp {
         let texture = ctx.load_texture(
             "test-waterfall",
-            egui::ColorImage::new([SPECTRUM_BINS, 220], Color32::BLACK),
+            egui::ColorImage::new([SPECTRUM_BINS, WATERFALL_ROWS], Color32::BLACK),
             TextureOptions::LINEAR,
         );
-        let texture_id = texture.id();
-        let mut app = ModemApp {
+        ModemApp {
             settings: Settings::default(),
             path: PathBuf::new(),
             load_failed: false,
@@ -569,29 +587,133 @@ mod tests {
             devices: audio::Devices::default(),
             monitor: Arc::new(Mutex::new(Monitor::default())),
             engine: None,
-            waterfall: vec![Color32::BLACK; SPECTRUM_BINS * 220],
+            waterfall: vec![Color32::BLACK; SPECTRUM_BINS * WATERFALL_ROWS],
             texture: Some(texture),
             spectrum_sequence: 0,
-            waterfall_floor: -80.0,
+            waterfall_floor: -65.0,
             error: None,
-        };
-        for height in [380.0, 620.0, 900.0] {
-            let mut plot_bounds = egui::Rect::NOTHING;
+        }
+    }
+
+    #[test]
+    fn input_status_keeps_following_controls_in_place_and_uses_level_colors() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let mut floor_position = None;
+        for (level, text, color) in [
+            (Some(InputLevel::Low), "Input LO", Color32::LIGHT_RED),
+            (Some(InputLevel::Ok), "Input OK", Color32::LIGHT_GREEN),
+            (Some(InputLevel::High), "Input HIGH", Color32::LIGHT_RED),
+        ] {
+            let state = Monitor {
+                running: true,
+                input_level: level,
+                ..Monitor::default()
+            };
             let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        Vec2::new(1160.0, height),
+                        Vec2::new(993.0, 634.0),
                     )),
                     ..Default::default()
                 },
                 |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.waterfall(ui, &state));
+                },
+            );
+            let find_text = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label => Some(text),
+                        _ => None,
+                    })
+                    .expect("rendered label")
+            };
+            let status = find_text(text);
+            assert_eq!(status.galley.job.sections[0].format.color, color);
+            let floor = find_text("Floor").pos;
+            if let Some(position) = floor_position {
+                assert_eq!(floor, position, "{text} moved the following controls");
+            } else {
+                floor_position = Some(floor);
+            }
+        }
+    }
+
+    #[test]
+    fn waterfall_keeps_fixed_height_and_full_width_while_log_grows() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let texture_id = app.texture.as_ref().unwrap().id();
+        let mut previous_log_height = 0.0;
+        for (height, speed, offset) in [
+            (380.0, Speed::Vhf1200, 0.0),
+            (634.0, Speed::Hf300, 65.0),
+            (900.0, Speed::Hf300, -85.0),
+        ] {
+            app.settings.speed = speed;
+            let state = Monitor {
+                tone_offset_hz: offset,
+                spectrum_sequence: app.spectrum_sequence + 1,
+                ..Monitor::default()
+            };
+            let mut plot_bounds = egui::Rect::NOTHING;
+            let mut log_bounds = egui::Rect::NOTHING;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(993.0, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("waterfall")
+                        .default_height(240.0)
+                        .show(ctx, |ui| {
+                            plot_bounds = ui.available_rect_before_wrap();
+                            app.waterfall(ui, &state);
+                        });
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        plot_bounds = ui.available_rect_before_wrap();
-                        app.waterfall(ui, &Monitor::default());
+                        log_bounds = ui.available_rect_before_wrap();
                     });
                 },
             );
+            let markers: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == Color32::from_rgb(240, 180, 60) =>
+                    {
+                        Some(points)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let texture_update = output
+                .textures_delta
+                .set
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == texture_id)
+                .expect("updated waterfall texture");
+            assert_eq!(texture_update.1.image.size(), [SPECTRUM_BINS, 140]);
+            assert_eq!(markers.len(), 2);
+            for (marker, hz) in markers.iter().zip([speed.tones().0, speed.tones().1]) {
+                let expected_x =
+                    plot_bounds.left() + (hz as f32 + offset) / SPECTRUM_HZ * plot_bounds.width();
+                assert!(
+                    (marker[0].x - expected_x).abs() <= 1.0,
+                    "height {height}: marker {}, expected {expected_x}, plot {plot_bounds:?}",
+                    marker[0].x
+                );
+                assert!((marker[1].x - expected_x).abs() <= 1.0);
+                assert!((marker[1].y - marker[0].y).abs() <= 12.0);
+            }
             let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
             let mesh = primitives
                 .iter()
@@ -612,6 +734,20 @@ mod tests {
                 .iter()
                 .map(|vertex| vertex.pos.x)
                 .fold(f32::NEG_INFINITY, f32::max);
+            let top = mesh
+                .vertices
+                .iter()
+                .map(|vertex| vertex.pos.y)
+                .fold(f32::INFINITY, f32::min);
+            let bottom = mesh
+                .vertices
+                .iter()
+                .map(|vertex| vertex.pos.y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!((bottom - top - 140.0).abs() <= 1.0, "height {height}");
+            assert!(log_bounds.top() > bottom);
+            assert!(log_bounds.height() > previous_log_height);
+            previous_log_height = log_bounds.height();
             assert!((left - plot_bounds.left()).abs() <= 1.0, "height {height}");
             assert!(
                 (right - plot_bounds.right()).abs() <= 1.0,

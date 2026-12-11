@@ -2,6 +2,7 @@ use crate::audio::{Audio, Health, Playback};
 use anyhow::{Context, Result, bail};
 use ax25sound::{
     config::{PttLine, Settings, Speed, TxFormat},
+    dcd::DcdDetector,
     kiss::{Command, Server},
     modem::{Demodulator, ax25_addresses, modulate_packet},
 };
@@ -21,6 +22,8 @@ use std::{
 pub const SPECTRUM_BINS: usize = 512;
 pub const SPECTRUM_HZ: f32 = 4000.0;
 pub const SPECTRUM_UPDATE_MS: u64 = 67;
+const DCD_HOLD: Duration = Duration::from_millis(200);
+const DCD_INPUT_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputLevel {
@@ -32,7 +35,7 @@ pub enum InputLevel {
 #[derive(Default)]
 struct InputLevelMeter {
     last_input: Option<Instant>,
-    last_high: Option<Instant>,
+    peaks: VecDeque<(Instant, f32)>,
     input_db: f32,
 }
 
@@ -40,25 +43,82 @@ impl InputLevelMeter {
     fn update(&mut self, input_db: f32, peak: f32, now: Instant) {
         self.last_input = Some(now);
         self.input_db = input_db;
-        if peak >= 0.707_945_76 {
-            self.last_high = Some(now);
+        // A decreasing queue keeps the rolling one-second maximum at the front.
+        while self
+            .peaks
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= Duration::from_secs(1))
+        {
+            self.peaks.pop_front();
         }
+        while self.peaks.back().is_some_and(|(_, value)| *value <= peak) {
+            self.peaks.pop_back();
+        }
+        self.peaks.push_back((now, peak));
+    }
+
+    fn peak_db(&self, now: Instant) -> f32 {
+        let peak = self
+            .peaks
+            .iter()
+            .find(|(time, _)| now.duration_since(*time) < Duration::from_secs(1))
+            .map_or(0.0, |(_, peak)| *peak);
+        20.0 * peak.max(1e-5).log10()
     }
 
     fn level(&self, now: Instant) -> Option<InputLevel> {
         if now.duration_since(self.last_input?) >= Duration::from_secs(1) {
             return None;
         }
-        if self
-            .last_high
-            .is_some_and(|time| now.duration_since(time) < Duration::from_secs(1))
-        {
+        if self.peak_db(now) >= -0.5 {
             Some(InputLevel::High)
         } else if self.input_db < -45.0 {
             Some(InputLevel::Low)
         } else {
             Some(InputLevel::Ok)
         }
+    }
+}
+
+struct RxAudioWindow {
+    samples: Vec<f32>,
+    cursor: usize,
+    count: usize,
+}
+
+impl RxAudioWindow {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            samples: vec![0.0; sample_rate.div_ceil(10) as usize],
+            cursor: 0,
+            count: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cursor = 0;
+        self.count = 0;
+    }
+
+    fn push(&mut self, sample: f32) {
+        self.samples[self.cursor] = sample;
+        self.cursor = (self.cursor + 1) % self.samples.len();
+        self.count = (self.count + 1).min(self.samples.len());
+    }
+
+    fn levels(&self) -> Option<(f32, f32)> {
+        if self.count == 0 {
+            return None;
+        }
+        let (power, peak) = self.samples[..self.count]
+            .iter()
+            .fold((0.0_f64, 0.0_f32), |(power, peak), &sample| {
+                (power + f64::from(sample).powi(2), peak.max(sample.abs()))
+            });
+        Some((
+            (10.0 * (power / self.count as f64).max(1e-10).log10()) as f32,
+            20.0 * peak.max(1e-5).log10(),
+        ))
     }
 }
 
@@ -78,7 +138,12 @@ pub struct Monitor {
     pub rejected_il2p: u64,
     pub queued: usize,
     pub input_db: f32,
+    pub input_peak_db: f32,
     pub input_level: Option<InputLevel>,
+    pub dcd_threshold: u8,
+    pub dcd_quality: f32,
+    pub dcd_valid: bool,
+    pub rx_bandpass: bool,
     pub tone_offset_hz: f32,
     pub spectrum: Vec<f32>,
     pub spectrum_sequence: u64,
@@ -102,7 +167,12 @@ impl Default for Monitor {
             rejected_il2p: 0,
             queued: 0,
             input_db: -100.0,
+            input_peak_db: -100.0,
             input_level: None,
+            dcd_threshold: Settings::default().dcd_threshold,
+            dcd_quality: 0.0,
+            dcd_valid: false,
+            rx_bandpass: false,
             tone_offset_hz: 0.0,
             spectrum: vec![-100.0; SPECTRUM_BINS],
             spectrum_sequence: 0,
@@ -158,10 +228,7 @@ fn frame_ascii(frame: &[u8]) -> String {
                 route.push('*');
             }
         }
-        (
-            format!("RX {route} | ASCII body (control/PID included): "),
-            &frame[addresses.len() * 7..],
-        )
+        (format!("RX {route}: "), &frame[addresses.len() * 7..])
     } else {
         (
             "RX raw ASCII (unrecognized AX.25 header): ".to_owned(),
@@ -247,9 +314,11 @@ impl Engine {
         let ptt = Ptt::open(&settings)?;
         let mut demod = Demodulator::new(settings.speed, audio.input_rate);
         demod.set_bit_repair(settings.repair_ax25);
+        demod.set_rx_bandpass(settings.rx_bandpass);
         let stop = Arc::new(AtomicBool::new(false));
         let mut worker = Worker {
             demod,
+            dcd: DcdDetector::new(settings.speed, audio.input_rate),
             spectrum: Spectrum::new(audio.input_rate),
             input: audio.input.clone(),
             errors: audio.errors.clone(),
@@ -266,6 +335,7 @@ impl Engine {
             tx: None,
             quiet_since: Instant::now(),
             input_level_meter: InputLevelMeter::default(),
+            rx_audio: RxAudioWindow::new(audio.input_rate),
             next_slot: Instant::now(),
             random: SystemTime::now().duration_since(UNIX_EPOCH)?.subsec_nanos(),
             dropped_input: 0,
@@ -274,6 +344,19 @@ impl Engine {
             let mut state = monitor.lock().expect("monitor poisoned");
             state.running = true;
             state.input_level = None;
+            state.dcd_threshold = worker.settings.dcd_threshold;
+            state.dcd_valid = false;
+            state.dcd_quality = 0.0;
+            state.rx_bandpass = worker.settings.rx_bandpass;
+            state.message(if worker.settings.rx_bandpass {
+                "RX band-pass enabled (decoder only)"
+            } else {
+                "RX band-pass disabled"
+            });
+            state.message(format!(
+                "Tone/timing DCD enabled ({}% threshold, 200 ms hold); half-duplex TX waits for fresh RX audio",
+                worker.settings.dcd_threshold,
+            ));
             state.message(format!(
                 "Started {}. Audio RX {} Hz / {} ch, TX {} Hz / {} ch. KISS 127.0.0.1:8001",
                 worker.settings.speed.label(),
@@ -282,6 +365,12 @@ impl Engine {
                 audio.output_rate,
                 audio.output_channels,
             ));
+            if let cpal::BufferSize::Fixed(frames) = audio.input_buffer_size {
+                state.message(format!(
+                    "RX capture buffer requested: {frames} frames ({:.0} ms)",
+                    f64::from(frames) * 1000.0 / f64::from(audio.input_rate),
+                ));
+            }
             state.message(if worker.settings.receive_only {
                 "RX only: output audio and serial PTT are not opened; KISS TX is rejected"
                     .to_string()
@@ -322,6 +411,8 @@ impl Engine {
                 state.transmitting = false;
                 state.busy = false;
                 state.input_level = None;
+                state.dcd_valid = false;
+                state.dcd_quality = 0.0;
                 state.clients = 0;
                 state.queued = 0;
                 state.message("Modem stopped; PTT released if the serial interface is responsive");
@@ -365,6 +456,7 @@ struct Worker {
     server: Server,
     ptt: Ptt,
     demod: Demodulator,
+    dcd: DcdDetector,
     spectrum: Spectrum,
     input: Receiver<Vec<f32>>,
     errors: Receiver<String>,
@@ -378,6 +470,7 @@ struct Worker {
     tx: Option<Transmission>,
     quiet_since: Instant,
     input_level_meter: InputLevelMeter,
+    rx_audio: RxAudioWindow,
     next_slot: Instant,
     random: u32,
     dropped_input: u64,
@@ -391,13 +484,87 @@ impl Worker {
             .message(message);
     }
 
-    fn reset_demodulator(&mut self) {
+    fn reset_receivers(&mut self) -> Result<()> {
         self.demod
             .reset(self.settings.speed, self.spectrum.sample_rate);
+        self.rx_audio.clear();
+        self.demod.set_tone_offset(self.spectrum.tone_offset_hz)?;
+        self.reset_dcd()
+    }
+
+    fn reset_dcd(&mut self) -> Result<()> {
+        self.dcd = DcdDetector::new(self.settings.speed, self.spectrum.sample_rate);
+        self.dcd.set_tone_offset(self.spectrum.tone_offset_hz)?;
+        self.input_level_meter.last_input = None;
+        self.quiet_since = Instant::now();
+        Ok(())
+    }
+
+    fn input_fresh(&self) -> bool {
+        self.input_level_meter
+            .last_input
+            .is_some_and(|time| time.elapsed() < DCD_INPUT_TIMEOUT)
+    }
+
+    fn channel_busy(&self) -> bool {
+        !self.input_fresh() || !self.input.is_empty() || self.quiet_since.elapsed() < DCD_HOLD
+    }
+
+    fn receive_block(
+        &mut self,
+        block: &[f32],
+        threshold: u8,
+        messages: &mut Vec<String>,
+    ) -> Result<f32> {
+        if !self.input_fresh() {
+            self.reset_dcd()?;
+        }
+        let power = block.iter().map(|x| x * x).sum::<f32>() / block.len() as f32;
+        let db = 10.0 * power.max(1e-10).log10();
+        let peak = block
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        self.input_level_meter.update(db, peak, Instant::now());
+        self.monitor.lock().expect("monitor poisoned").input_db = db;
+        let mut quality = 0.0_f32;
+        for &sample in block {
+            self.spectrum.push(sample);
+            if self.tx.is_some() && !self.duplex {
+                continue;
+            }
+            self.rx_audio.push(sample);
+            let score = self.dcd.push(sample);
+            quality = quality.max(score);
+            if let Some(frame) = self.demod.push(sample) {
+                let (average, peak) = self
+                    .rx_audio
+                    .levels()
+                    .expect("received frames have audio samples");
+                self.server.broadcast(&frame, messages);
+                let mut state = self.monitor.lock().expect("monitor poisoned");
+                state.rx_frames += 1;
+                state.message(format!(
+                    "RX {}{} {} bytes -> KISS port 0 | audio avg {average:.1} / peak {peak:.1} dBFS (100 ms)",
+                    self.demod.last_format.label(),
+                    if self.demod.last_repaired {
+                        " [single-bit repaired]"
+                    } else {
+                        ""
+                    },
+                    frame.len()
+                ));
+                state.message(frame_ascii(&frame));
+            }
+        }
+        if quality >= f32::from(threshold) {
+            self.quiet_since = Instant::now();
+        }
+        Ok(quality)
     }
 
     fn run(&mut self) -> Result<()> {
         let mut last_update = Instant::now();
+        let mut dcd_quality = 0.0_f32;
         while !self.stop.load(Ordering::Acquire) {
             if self.health.failed.load(Ordering::Acquire) {
                 let details: Vec<_> = self.errors.try_iter().collect();
@@ -409,11 +576,11 @@ impl Worker {
             let dropped = self.health.dropped_input.load(Ordering::Relaxed);
             if dropped != self.dropped_input {
                 self.message(format!(
-                    "RX overrun: {} audio blocks lost; decoder reset",
+                    "RX overrun: {} audio blocks lost; decoder/DCD reset",
                     dropped - self.dropped_input
                 ));
                 self.dropped_input = dropped;
-                self.reset_demodulator();
+                self.reset_receivers()?;
                 // Discard the buffered pre-gap samples as well, so HDLC cannot bridge a gap.
                 while self.input.try_recv().is_ok() {}
             }
@@ -423,41 +590,28 @@ impl Worker {
             for command in commands {
                 self.command(command);
             }
+            let (dcd_threshold, rx_bandpass) = {
+                let state = self.monitor.lock().expect("monitor poisoned");
+                (state.dcd_threshold, state.rx_bandpass)
+            };
+            if rx_bandpass != self.settings.rx_bandpass {
+                self.demod.set_rx_bandpass(rx_bandpass);
+                self.settings.rx_bandpass = rx_bandpass;
+                self.message(format!(
+                    "RX band-pass {}; receive synchronization reset",
+                    if rx_bandpass {
+                        "enabled (decoder only)"
+                    } else {
+                        "disabled"
+                    },
+                ));
+            }
             for _ in 0..16 {
                 let Ok(block) = self.input.try_recv() else {
                     break;
                 };
-                let power = block.iter().map(|x| x * x).sum::<f32>() / block.len() as f32;
-                let db = 10.0 * power.max(1e-10).log10();
-                let peak = block
-                    .iter()
-                    .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-                self.input_level_meter.update(db, peak, Instant::now());
-                if db > self.settings.squelch_db {
-                    self.quiet_since = Instant::now();
-                }
-                self.monitor.lock().expect("monitor poisoned").input_db = db;
-                for sample in block {
-                    self.spectrum.push(sample);
-                    if (self.tx.is_none() || self.duplex)
-                        && let Some(frame) = self.demod.push(sample)
-                    {
-                        self.server.broadcast(&frame, &mut messages);
-                        let mut state = self.monitor.lock().expect("monitor poisoned");
-                        state.rx_frames += 1;
-                        state.message(format!(
-                            "RX {}{} {} bytes -> KISS port 0",
-                            self.demod.last_format.label(),
-                            if self.demod.last_repaired {
-                                " [single-bit repaired]"
-                            } else {
-                                ""
-                            },
-                            frame.len()
-                        ));
-                        state.message(frame_ascii(&frame));
-                    }
-                }
+                dcd_quality =
+                    dcd_quality.max(self.receive_block(&block, dcd_threshold, &mut messages)?);
             }
             for message in messages {
                 self.message(message);
@@ -467,7 +621,11 @@ impl Worker {
                 let mut state = self.monitor.lock().expect("monitor poisoned");
                 state.clients = self.server.client_count();
                 state.input_level = self.input_level_meter.level(Instant::now());
-                state.busy = self.quiet_since.elapsed() < Duration::from_millis(200);
+                state.input_peak_db = self.input_level_meter.peak_db(Instant::now());
+                state.dcd_valid = self.input_fresh() && (self.tx.is_none() || self.duplex);
+                state.dcd_quality = if state.dcd_valid { dcd_quality } else { 0.0 };
+                dcd_quality = 0.0;
+                state.busy = self.channel_busy();
                 state.transmitting = self.tx.is_some();
                 state.queued = self.queued.len();
                 state.bad_fcs = self.demod.stats.bad_fcs;
@@ -481,6 +639,7 @@ impl Worker {
                     state.spectrum = spectrum;
                     state.tone_offset_hz = offset_hz;
                     self.demod.set_tone_offset(offset_hz)?;
+                    self.dcd.set_tone_offset(offset_hz)?;
                     state.spectrum_sequence += 1;
                 }
                 last_update = Instant::now();
@@ -532,8 +691,7 @@ impl Worker {
                     self.ptt.set(false).context("Cannot release PTT")?;
                     let length = tx.length;
                     self.tx = None;
-                    self.reset_demodulator();
-                    self.quiet_since = Instant::now();
+                    self.reset_receivers()?;
                     let mut state = self.monitor.lock().expect("monitor poisoned");
                     state.tx_frames += 1;
                     state.message(format!("TX {length} bytes from KISS port 0"));
@@ -545,7 +703,7 @@ impl Worker {
             return Ok(());
         }
         if !self.duplex {
-            if self.quiet_since.elapsed() < Duration::from_millis(200) {
+            if self.channel_busy() {
                 self.next_slot =
                     Instant::now() + Duration::from_millis(u64::from(self.settings.slot_ms));
                 return Ok(());
@@ -766,6 +924,70 @@ mod tests {
     use std::{io::Read, net::TcpStream};
 
     #[test]
+    fn live_dcd_controls_ignore_louder_hiss_and_detect_quieter_packets() {
+        let (mut worker, sender) = test_worker();
+        let mut seed = 41_u32;
+        let hiss: Vec<_> = (0..48_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as f64 / f64::from(u32::MAX) - 0.5) as f32 * 0.8
+            })
+            .collect();
+        let packet = modulate_packet(
+            b"DCD must not depend on audio volume",
+            &Settings {
+                tx_level: 0.04,
+                ..Settings::default()
+            },
+            48_000,
+        )
+        .unwrap();
+        let stop = worker.stop.clone();
+        let monitor = worker.monitor.clone();
+        let thread = thread::spawn(move || worker.run());
+        let observe = |threshold: u8, samples: &[f32], busy: bool, bandpass: bool| {
+            {
+                let mut state = monitor.lock().unwrap();
+                state.dcd_threshold = threshold;
+                state.rx_bandpass = bandpass;
+            }
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(3);
+            let mut blocks = samples.chunks(crate::audio::BLOCK).cycle();
+            while Instant::now() < deadline {
+                if sender
+                    .send_timeout(blocks.next().unwrap().to_vec(), Duration::from_millis(100))
+                    .is_err()
+                {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+                let state = monitor.lock().unwrap();
+                if start.elapsed() >= Duration::from_millis(300)
+                    && state.dcd_valid
+                    && state.busy == busy
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        let static_clear = observe(30, &hiss, false, false);
+        let strict_clear = observe(95, &packet, false, false);
+        let packet_busy = observe(30, &packet, true, false);
+        let filtered_busy = observe(30, &packet, true, true);
+        let static_clear_again = observe(30, &hiss, false, true);
+        stop.store(true, Ordering::Release);
+        thread.join().unwrap().unwrap();
+        assert!(static_clear && static_clear_again, "hiss must not hold DCD");
+        assert!(strict_clear, "a stricter live threshold must clear DCD");
+        assert!(
+            packet_busy && filtered_busy,
+            "quieter packets assert DCD independently of RX filtering"
+        );
+    }
+
+    #[test]
     fn input_level_reports_quiet_static_and_held_peaks() {
         let mut meter = InputLevelMeter::default();
         let now = Instant::now();
@@ -777,8 +999,11 @@ mod tests {
         assert_eq!(meter.level(now), Some(InputLevel::Ok));
 
         // Even when the average is low, a near-full-scale peak needs attention.
-        meter.update(-60.0, 0.71, now);
+        meter.update(-17.0, 0.8, now);
+        assert_eq!(meter.level(now), Some(InputLevel::Ok));
+        meter.update(-60.0, 0.95, now);
         assert_eq!(meter.level(now), Some(InputLevel::High));
+        assert!((meter.peak_db(now) - -0.4455).abs() < 0.001);
         let later = now + Duration::from_millis(900);
         meter.update(-20.0, 0.3, later);
         assert_eq!(meter.level(later), Some(InputLevel::High));
@@ -786,7 +1011,32 @@ mod tests {
             meter.level(now + Duration::from_secs(1)),
             Some(InputLevel::Ok)
         );
+        assert!((meter.peak_db(now + Duration::from_secs(1)) - -10.4576).abs() < 0.001);
         assert_eq!(meter.level(later + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn rx_audio_window_measures_recent_raw_samples_and_forgets_louder_history() {
+        for rate in [8000, 44_100, 48_000, 192_000] {
+            let mut meter = RxAudioWindow::new(rate);
+            assert_eq!(meter.levels(), None);
+            for _ in 0..rate / 5 {
+                meter.push(0.9);
+            }
+            for _ in 0..rate / 10 {
+                meter.push(0.125);
+            }
+            let (average, peak) = meter.levels().unwrap();
+            let expected = 20.0 * 0.125_f32.log10();
+            assert!((average - expected).abs() < 0.001, "{rate}: {average}");
+            assert!((peak - expected).abs() < 0.001, "{rate}: {peak}");
+            meter.clear();
+            assert_eq!(meter.levels(), None);
+            meter.push(-0.25);
+            let (average, peak) = meter.levels().unwrap();
+            assert!((average - 20.0 * 0.25_f32.log10()).abs() < 0.001);
+            assert!((peak - average).abs() < 0.001);
+        }
     }
 
     fn test_worker() -> (Worker, Sender<Vec<f32>>) {
@@ -797,6 +1047,7 @@ mod tests {
         demod.set_bit_repair(settings.repair_ax25);
         let worker = Worker {
             demod,
+            dcd: DcdDetector::new(settings.speed, 48_000),
             spectrum: Spectrum::new(48_000),
             input,
             errors,
@@ -818,6 +1069,7 @@ mod tests {
             tx: None,
             quiet_since: Instant::now(),
             input_level_meter: InputLevelMeter::default(),
+            rx_audio: RxAudioWindow::new(48_000),
             next_slot: Instant::now(),
             random: 123,
             dropped_input: 0,
@@ -858,15 +1110,20 @@ mod tests {
     fn decoded_audio_reaches_a_real_kiss_tcp_client_without_fcs() {
         let frame =
             b"\x9c\x9e\x86\x82\x98\x98\x60\x9c\x60\x86\x82\x98\x98\x61\x00\xf0binary:\xc0\xdb";
-        for (format, repaired) in [
-            (TxFormat::Ax25, false),
-            (TxFormat::Il2pCrc, false),
-            (TxFormat::Ax25, true),
+        for (format, repaired, rx_bandpass) in [
+            (TxFormat::Ax25, false, false),
+            (TxFormat::Il2pCrc, false, false),
+            (TxFormat::Ax25, true, false),
+            (TxFormat::Ax25, false, true),
+            (TxFormat::Il2pCrc, false, true),
+            (TxFormat::Ax25, true, true),
         ] {
             let (mut worker, sender) = test_worker();
             worker.settings.tx_format = format;
+            worker.settings.tx_tail_ms = 10;
+            worker.monitor.lock().unwrap().rx_bandpass = rx_bandpass;
             let samples = if repaired {
-                let bits = ax25sound::modem::frame_bits(frame, 45, 15);
+                let bits = ax25sound::modem::frame_bits(frame, 45, 2);
                 let (mark, space) = worker.settings.speed.tones();
                 let mut samples = Vec::new();
                 let mut tone = true;
@@ -887,7 +1144,17 @@ mod tests {
             } else {
                 modulate_packet(frame, &worker.settings, 48_000).unwrap()
             };
-            for block in samples.chunks(crate::audio::BLOCK) {
+            let amplitude = if repaired {
+                0.5
+            } else {
+                worker.settings.tx_level
+            };
+            let expected_peak = 20.0 * amplitude.log10();
+            let expected_average = expected_peak - 10.0 * 2.0_f32.log10();
+            let mut audio = vec![0.9; 9600];
+            audio.extend(samples);
+            audio.extend(vec![0.9; crate::audio::BLOCK * 2]);
+            for block in audio.chunks(crate::audio::BLOCK) {
                 sender.send(block.to_vec()).unwrap();
             }
             let mut client = TcpStream::connect(worker.server.local_addr().unwrap()).unwrap();
@@ -910,10 +1177,35 @@ mod tests {
             assert_eq!(received, expected, "{format:?}");
             assert_eq!(monitor.lock().unwrap().rx_frames, 1);
             assert_eq!(stats.repaired_frames, u64::from(repaired));
+            {
+                let state = monitor.lock().unwrap();
+                let summary = state
+                    .log
+                    .iter()
+                    .find(|message| message.contains(" bytes -> KISS port 0 | audio avg "))
+                    .expect("RX summary includes audio levels");
+                let (_, levels) = summary.split_once(" | audio avg ").unwrap();
+                let (average, peak) = levels.split_once(" / peak ").unwrap();
+                let average: f32 = average.parse().unwrap();
+                let peak: f32 = peak
+                    .strip_suffix(" dBFS (100 ms)")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!((average - expected_average).abs() < 0.15, "{summary}");
+                assert!((peak - expected_peak).abs() < 0.05, "{summary}");
+            }
+            assert_eq!(
+                monitor
+                    .lock()
+                    .unwrap()
+                    .log
+                    .iter()
+                    .any(|message| message.contains("RX band-pass enabled")),
+                rx_bandpass,
+            );
             assert!(monitor.lock().unwrap().log.iter().any(|message| {
-                message.ends_with(
-                    r"RX N0CALL>NOCALL | ASCII body (control/PID included): \x00\xF0binary:\xC0\xDB"
-                )
+                message.ends_with(r"RX N0CALL>NOCALL: \x00\xF0binary:\xC0\xDB")
             }));
             assert_eq!(
                 monitor
@@ -933,7 +1225,7 @@ mod tests {
             \xa4\x8a\x98\x82\xb2\x40\xe1\x03\xf0Hello\r\n\t\x00\x1b\x7f\x80\xc0\xdb\\end";
         assert_eq!(
             frame_ascii(frame),
-            r"RX N0CALL-15>NOCALL-2,RELAY* | ASCII body (control/PID included): \x03\xF0Hello\r\n\t\x00\x1B\x7F\x80\xC0\xDB\\end"
+            r"RX N0CALL-15>NOCALL-2,RELAY*: \x03\xF0Hello\r\n\t\x00\x1B\x7F\x80\xC0\xDB\\end"
         );
     }
 
@@ -948,10 +1240,7 @@ mod tests {
         for &(body, expected) in cases {
             frame.truncate(14);
             frame.extend(body);
-            assert_eq!(
-                frame_ascii(&frame),
-                format!("RX N0CALL>NOCALL | ASCII body (control/PID included): {expected}")
-            );
+            assert_eq!(frame_ascii(&frame), format!("RX N0CALL>NOCALL: {expected}"));
         }
         for (frame, expected) in [
             (&b""[..], ""),
@@ -978,6 +1267,7 @@ mod tests {
         worker.transmit().unwrap();
         assert!(worker.tx.is_none(), "must not TX on a busy channel");
         worker.quiet_since = Instant::now() - Duration::from_secs(1);
+        worker.input_level_meter.update(-100.0, 0.0, Instant::now());
         worker.next_slot = Instant::now();
         worker.transmit().unwrap();
         assert!(worker.tx.is_some());
@@ -1007,6 +1297,88 @@ mod tests {
                 .collect::<Vec<_>>(),
             [frame]
         );
+    }
+
+    #[test]
+    fn detected_packet_defers_queued_tx_until_hold_expires_with_fresh_clear_audio() {
+        let (mut worker, sender) = test_worker();
+        worker.command(Command::Persistence(255));
+        worker.command(Command::Data(b"queued outgoing packet".to_vec()));
+        worker.quiet_since = Instant::now() - Duration::from_secs(1);
+        worker.transmit().unwrap();
+        assert!(worker.tx.is_none(), "missing input is not a clear channel");
+        worker.input_level_meter.last_input = Some(Instant::now() - DCD_INPUT_TIMEOUT);
+        worker.transmit().unwrap();
+        assert!(worker.tx.is_none(), "stale input must defer TX");
+
+        worker.input_level_meter.update(-100.0, 0.0, Instant::now());
+        sender.send(vec![0.0; crate::audio::BLOCK]).unwrap();
+        worker.transmit().unwrap();
+        assert!(worker.tx.is_none(), "unexamined input must defer TX");
+        worker.input.try_recv().unwrap();
+
+        let packet = modulate_packet(b"incoming packet", &worker.settings, 48_000).unwrap();
+        let mut messages = Vec::new();
+        worker
+            .receive_block(&packet[..9600], 30, &mut messages)
+            .unwrap();
+        assert_eq!(
+            worker.monitor.lock().unwrap().rx_frames,
+            0,
+            "DCD must assert during preamble, before CRC"
+        );
+        assert!(worker.dcd.quality >= 30.0);
+        worker.transmit().unwrap();
+        assert!(
+            worker.tx.is_none(),
+            "detected activity must defer queued TX"
+        );
+
+        worker
+            .receive_block(&vec![0.0; 4800], 30, &mut messages)
+            .unwrap();
+        let last_busy = worker.quiet_since;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while worker.tx.is_none() && Instant::now() < deadline {
+            worker
+                .receive_block(&vec![0.0; crate::audio::BLOCK], 30, &mut messages)
+                .unwrap();
+            worker.transmit().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            worker.tx.is_some(),
+            "clear channel must eventually release queued TX"
+        );
+        assert!(
+            last_busy.elapsed() >= DCD_HOLD,
+            "must respect the busy hold"
+        );
+    }
+
+    #[test]
+    fn full_duplex_remains_an_explicit_carrier_sense_override() {
+        let (mut worker, _) = test_worker();
+        worker.command(Command::Data(b"explicit full-duplex packet".to_vec()));
+        worker.command(Command::FullDuplex(true));
+        worker.transmit().unwrap();
+        assert!(worker.tx.is_some());
+    }
+
+    #[test]
+    fn delayed_but_contiguous_input_rearms_dcd_without_discarding_the_received_frame() {
+        let (mut worker, _) = test_worker();
+        let frame: Vec<_> = (0..128).collect();
+        let samples = modulate_packet(&frame, &worker.settings, 48_000).unwrap();
+        let (first, second) = samples.split_at(samples.len() / 2);
+        let mut messages = Vec::new();
+        worker.receive_block(first, 30, &mut messages).unwrap();
+        assert_eq!(worker.monitor.lock().unwrap().rx_frames, 0);
+        worker.input_level_meter.last_input = Some(Instant::now() - DCD_INPUT_TIMEOUT);
+        worker.quiet_since = Instant::now() - Duration::from_secs(1);
+        worker.receive_block(second, 30, &mut messages).unwrap();
+        assert_eq!(worker.monitor.lock().unwrap().rx_frames, 1);
+        assert!(worker.channel_busy());
     }
 
     #[test]

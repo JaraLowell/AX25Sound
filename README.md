@@ -1,7 +1,7 @@
 # AX25Sound
 
 A native Rust sound-card **packet-radio modem**, with a Soundmodem-style
-spectrum/waterfall display. This is an original implementation.
+waterfall display. This is an original implementation.
 
 ## Current milestone
 
@@ -16,8 +16,8 @@ spectrum/waterfall display. This is an original implementation.
   independent clock recovery and duplicate suppression.
 - Bidirectional **KISS TCP at `127.0.0.1:8001`, KISS port 0**.
 - Native UI with input/output device selection, audio-channel selection, serial
-  RTS/DTR PTT, polarity, TX level, and a live 0-4 kHz spectrum/waterfall.
-- Half-duplex p-persistent CSMA, configurable busy threshold, TX delay/tail,
+  RTS/DTR PTT, polarity, TX level, and a live 0-4 kHz waterfall with tone markers.
+- Half-duplex p-persistent CSMA with tone/timing DCD, configurable threshold, TX delay/tail,
   persistence and slot time. TX delay and tail use HDLC flags for AX.25 or
   alternating-tone preamble/tail for IL2P.
 - Settings saved automatically after edits and recalled on restart.
@@ -85,28 +85,68 @@ depend on system libraries. The macOS binaries are unsigned and not notarized.
    `127.0.0.1`, port `8001`, channel/port `0`. The listener is available only
    while the modem is running. It is intentionally not exposed to the LAN.
 5. Adjust radio receive audio to avoid clipping. The dBFS display measures
-   received audio level. Set **Busy threshold** above the idle noise floor but
-   below real packet signals. A continuous noise signal above this threshold
-   will defer transmission; the waterfall itself is not a squelch control.
+   received audio level, not channel occupancy. Start **DCD threshold** at 30%
+   and check that idle hiss shows CLEAR while actual packets show BUSY, even
+   when packets are quieter than the hiss. The waterfall is not a squelch control.
 6. Set transmit audio/deviation using your radio/interface's prescribed method.
    A TX level of 0.35 is only a starting point, not a calibrated deviation.
 
-The **DCD** light beside ONLINE is red when the existing audio-level carrier
-sense is busy and gray when clear. It follows the Busy threshold and its 200 ms
-hold; it is not a packet detector. DCD is unavailable while stopped or when
-audio input has gone stale. Clear does not guarantee transmission: RX-only,
-transmit activity, persistence and KISS full-duplex also affect TX.
-Set the threshold above idle static but below packet audio; if static and
-packets overlap in level, this simple carrier sense cannot reliably distinguish
-them.
+The **DCD** light beside ONLINE is red when packet-like activity is sensed and
+gray when clear, with a **200 ms busy hold**. It uses the selected channel's raw
+audio: normalized AFSK tone coherence plus symbol-rate transition timing, not
+audio volume or successful CRC decoding. A damaged/undecodable packet can still
+defer TX. At 300 baud DCD follows the receive tone-frequency offset.
+
+**DCD quality** shows the recent peak tone/timing score. **DCD threshold** is a
+5-95% score threshold, default **30%**: lower is more sensitive, higher is stricter.
+This is not SNR, decoding probability, or the same scale as UZ7HO. Adjust while
+listening to both hiss and real packets; overly high settings can miss traffic,
+overly low settings can falsely hold BUSY. Stationary tones and other modulation
+types are not reliably covered, and very weak/distorted packets may still be
+missed. CLEAR is not permission to transmit: listen and verify operation first.
+
+`DCD --` means unavailable: stopped, missing/stale input, or half-duplex TX.
+Half-duplex TX is deferred without fresh input (250 ms timeout), while input is
+pending analysis, and for 200 ms after startup/input recovery, an overrun or TX.
+Persistence and slot time still apply after clear. KISS full-duplex explicitly
+bypasses carrier sensing; do not enable it for a normal single-radio VOX setup.
+The wider slider works live, saves automatically, uses 1% Left/Right steps
+while focused, and allows direct number editing. It never gates decoding.
+Old saved `squelch_db` audio-level thresholds are replaced by the 30% default,
+not reinterpreted as percentages. Floor defaults to -65 dB and changes only display colours.
 
 The **Input** indicator includes all received audio, including idle static:
-LOW means the latest block's average is below -45 dBFS, HIGH means a sample
-reached -3 dBFS or higher within the last second, and OK means neither warning
+LO means the latest block's average is below -45 dBFS, HIGH means a sample
+reached -0.5 dBFS or higher within the last second, and OK means neither warning
 applies. These are level guidelines, not a signal-to-noise or decode-quality
 measurement. Squelched silence can show LOW, and OK cannot rule out clipping
 earlier in the audio path. Use actual packet audio to set levels and leave
-headroom for peaks. No input level is shown while stopped or if input goes stale.
+headroom for peaks. Average and one-second maximum peak levels are displayed
+separately. No input level is shown while stopped or if input goes stale.
+The fixed-width status label keeps the controls in place: LO/HIGH are red,
+and OK is green.
+
+### Optional RX band-pass
+
+The **RX band-pass** checkbox beside Floor can be toggled while running and
+is saved automatically. It defaults to off, including for existing settings.
+It filters only the selected channel's decoder input, using a second-order
+Butterworth high-pass followed by a second-order Butterworth low-pass:
+
+- 1200 baud: 500-3000 Hz.
+- 300 baud: 1200-2200 Hz, allowing the supported +/-100 Hz tone offset.
+
+Raw input levels, clipping warnings, DCD, waterfall and TX are unchanged.
+There is no receive-audio playback, so this does not change speaker audio or
+external recordings. Switching resets receive synchronization and is logged;
+compare between packets, not midway through a frame. Decoder counters are
+retained, and the filter stays enabled across audio-overrun resets.
+
+Filtering can reduce out-of-band rumble and hiss, but cannot remove noise
+overlapping the packet tones or undo clipping. It may help or hurt reception
+depending on the signal, so compare actual CRC-valid packet reception.
+FM idle hiss can be louder than received packets; the independent DCD detector
+uses tone/timing quality rather than comparing their volumes.
 
 ### GPNG and SignaLink USB
 
@@ -114,6 +154,8 @@ headroom for peaks. No input level is shown while stopped or if input goes stale
   **PTT = None / radio VOX**. The SignaLink keys the radio from transmit audio;
   no serial control line is normally required. Adjust its RX/TX/DLY controls
   according to the interface/radio documentation.
+  Software DCD still matters: half-duplex CSMA delays sending TX audio while
+  the packet channel is busy; VOX only keys the radio once that audio starts.
 - In GPNG's modem settings, select **KISS over TCP**, host **127.0.0.1**,
   TCP port **8001**, KISS port **0**. GPNG's existing KISS transport is compatible;
   no client code changes are required. Its default TCP port may differ, so set
@@ -126,15 +168,27 @@ tolerates swapped mark/space. Avoid browser/OS speech noise suppression and
 audio enhancements when possible: these can damage packet signals.
 
 The waterfall shows live received audio, newest at the top, approximately 15
-rows/second when the UI is keeping up. Amber markers show the active AFSK
+rows/second when the UI is keeping up. Amber markers in a compact bar above
+the waterfall show the active AFSK
 frequencies; at 300 baud they follow the estimated receive offset, up to
 +/-100 Hz (receive only; TX remains at 1600/1800 Hz). The display floor adjusts
 visualization only.
-The waterfall stretches to the full 0-4 kHz frequency axis independently of
-panel height, so its horizontal positions match the spectrum above it.
+The waterfall has a fixed height of 140 logical pixels and stretches to the
+full 0-4 kHz frequency axis, aligned with the tone-marker bar above it.
+It keeps 140 history rows (about nine seconds), with one update per logical
+pixel vertically rather than squeezing a taller history into the strip.
+The packet log below uses the remaining window space, growing as the window
+gets taller.
+The default window content area is 993 x 634 logical pixels and remains resizable.
 
 Each received frame also gets an ASCII monitor line below its byte-count/KISS
-summary. AX.25 addresses appear as `SOURCE>DESTINATION,DIGIPEATER`, with SSIDs
+summary. The summary includes `audio avg ... / peak ... dBFS (100 ms)`:
+raw selected-channel RMS average and absolute peak over the last 100 ms of
+received samples ending at frame detection (or all available samples if shorter).
+These are not whole-packet averages or Dire Wolf's audio-level scale. The RX
+band-pass does not affect them, and samples arriving after decoding are excluded.
+Very short frames or hiss returning before frame detection can include some idle audio.
+AX.25 addresses appear as `SOURCE>DESTINATION,DIGIPEATER`, with SSIDs
 and `*` on digipeaters marked as already repeated. Printable ASCII is shown
 directly; CR/LF/tab are escaped as `\r`, `\n`, `\t`, backslashes as `\\`, and
 other bytes as `\xNN`. Binary data cannot introduce fake log lines.
@@ -142,6 +196,12 @@ The displayed body includes control/PID bytes: the modem does not guess the
 negotiated modulo-8/128 control length of a connected session. Unrecognized or
 truncated AX.25 headers are explicitly labeled and shown as escaped raw bytes.
 This display works for AX.25 and IL2P+CRC reception and never changes KISS data.
+
+On Windows, input capture requests a 50 ms buffer, bounded by the device's
+supported sizes, to give the capture thread more scheduling headroom than a
+small driver-default buffer. The requested size is logged at startup; devices
+that do not report buffer-size limits retain their default. This is separate
+from the application's audio queue and does not change AFSK decoding.
 
 **Radio safety:** initial launch is stopped, even when settings were restored.
 No frame is transmitted until a KISS host submits one. Test first with the radio
@@ -264,7 +324,10 @@ Automated tests cover CRC against a known vector, HDLC stuffing and corruption,
 300/1200-baud AFSK with noise/DC offset and +/-500 ppm sample-clock mismatch at
 8/44.1/48/96/192 kHz, 300-baud offset estimation and shifted-frame reception,
 TCP KISS fragmentation/escaping, audio-to-KISS integration, TX carrier
-deferral/playback drain, settings replacement/reload, and waterfall tone
+deferral/playback drain, signal-aware DCD against louder white/band-limited
+noise, quieter packets, stationary tones and unframed/shifted AFSK, live DCD
+threshold/filter independence, missing/stale input lockout,
+settings replacement/reload, and waterfall tone
 location. IL2P tests include the independent specification's I/S/U examples,
 header and payload RS correction up to their stated limits, Hamming CRC
 correction, bad/missing CRC rejection, reversed tone polarity, format

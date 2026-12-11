@@ -70,6 +70,7 @@ pub struct Settings {
     pub tx_format: TxFormat,
     pub receive_only: bool,
     pub repair_ax25: bool,
+    pub rx_bandpass: bool,
     pub serial_port: Option<String>,
     pub ptt_line: PttLine,
     pub ptt_inverted: bool,
@@ -78,7 +79,7 @@ pub struct Settings {
     pub tx_tail_ms: u32,
     pub persistence: u8,
     pub slot_ms: u32,
-    pub squelch_db: f32,
+    pub dcd_threshold: u8,
 }
 
 impl Default for Settings {
@@ -92,6 +93,7 @@ impl Default for Settings {
             tx_format: TxFormat::Ax25,
             receive_only: false,
             repair_ax25: true,
+            rx_bandpass: false,
             serial_port: None,
             ptt_line: PttLine::Rts,
             ptt_inverted: false,
@@ -100,7 +102,7 @@ impl Default for Settings {
             tx_tail_ms: 100,
             persistence: 63,
             slot_ms: 100,
-            squelch_db: -45.0,
+            dcd_threshold: 30,
         }
     }
 }
@@ -110,8 +112,8 @@ impl Settings {
         if !self.tx_level.is_finite() || !(0.0..=1.0).contains(&self.tx_level) {
             bail!("TX level must be between 0 and 1");
         }
-        if !self.squelch_db.is_finite() || !(-90.0..=0.0).contains(&self.squelch_db) {
-            bail!("Squelch must be between -90 and 0 dBFS");
+        if !(5..=95).contains(&self.dcd_threshold) {
+            bail!("DCD threshold must be between 5 and 95 percent");
         }
         if self.tx_delay_ms > 10_000 || self.tx_tail_ms > 10_000 {
             bail!("TX delay and tail must be at most 10000 ms");
@@ -178,6 +180,11 @@ mod tests {
         settings.tx_level = 0.4;
         settings.slot_ms = 0;
         assert!(settings.validate().is_err());
+        settings.slot_ms = 100;
+        for threshold in [0, 4, 96, 255] {
+            settings.dcd_threshold = threshold;
+            assert!(settings.validate().is_err());
+        }
     }
 
     #[test]
@@ -192,6 +199,8 @@ mod tests {
             tx_format: TxFormat::Il2pCrc,
             receive_only: true,
             repair_ax25: false,
+            rx_bandpass: true,
+            dcd_threshold: 42,
             ..Settings::default()
         };
         settings.save(&path).unwrap();
@@ -202,9 +211,14 @@ mod tests {
         let valid = std::fs::read(&path).unwrap();
         let mut legacy: serde_json::Value = serde_json::from_slice(&valid).unwrap();
         legacy.as_object_mut().unwrap().remove("repair_ax25");
+        legacy.as_object_mut().unwrap().remove("rx_bandpass");
+        legacy.as_object_mut().unwrap().remove("dcd_threshold");
+        legacy["squelch_db"] = serde_json::json!(-16.0);
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let migrated = Settings::load(&path).unwrap();
         assert!(migrated.repair_ax25);
+        assert!(!migrated.rx_bandpass);
+        assert_eq!(migrated.dcd_threshold, 30);
         assert_eq!(migrated.input_device, settings.input_device);
         assert_eq!(migrated.speed, settings.speed);
         std::fs::write(&path, &valid).unwrap();

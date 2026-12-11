@@ -60,6 +60,7 @@ pub struct Audio {
     pub input_rate: u32,
     pub output_rate: u32,
     pub input_channels: u16,
+    pub input_buffer_size: cpal::BufferSize,
     pub output_channels: u16,
     pub input: Receiver<Vec<f32>>,
     pub errors: Receiver<String>,
@@ -132,6 +133,12 @@ impl Audio {
             drain_ms: AtomicU64::new(100),
         });
         let config: StreamConfig = input_config.clone().into();
+        #[cfg(target_os = "windows")]
+        let config = StreamConfig {
+            buffer_size: capture_buffer_size(input_rate, input_config.buffer_size()),
+            ..config
+        };
+        let input_buffer_size = config.buffer_size;
         let input_stream = match input_config.sample_format() {
             SampleFormat::F32 => input_stream::<f32>,
             SampleFormat::I16 => input_stream::<i16>,
@@ -173,12 +180,23 @@ impl Audio {
             input_rate,
             output_rate,
             input_channels: input_config.channels(),
+            input_buffer_size,
             output_channels,
             input,
             errors,
             health,
             playback,
         })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_buffer_size(rate: u32, supported: &cpal::SupportedBufferSize) -> cpal::BufferSize {
+    match supported {
+        cpal::SupportedBufferSize::Range { min, max } => {
+            cpal::BufferSize::Fixed(rate.div_ceil(20).clamp(*min, *max))
+        }
+        cpal::SupportedBufferSize::Unknown => cpal::BufferSize::Default,
     }
 }
 
@@ -276,4 +294,27 @@ where
         },
         None,
     )?)
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_buffer_respects_device_limits_and_unknown_sizes() {
+        for (rate, min, max, expected) in [
+            (44_100, 0, u32::MAX, 2205),
+            (48_000, 4800, 9600, 4800),
+            (48_000, 128, 512, 512),
+        ] {
+            assert_eq!(
+                capture_buffer_size(rate, &cpal::SupportedBufferSize::Range { min, max }),
+                cpal::BufferSize::Fixed(expected),
+            );
+        }
+        assert_eq!(
+            capture_buffer_size(48_000, &cpal::SupportedBufferSize::Unknown),
+            cpal::BufferSize::Default,
+        );
+    }
 }
