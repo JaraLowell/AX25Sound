@@ -22,6 +22,46 @@ pub const SPECTRUM_BINS: usize = 512;
 pub const SPECTRUM_HZ: f32 = 4000.0;
 pub const SPECTRUM_UPDATE_MS: u64 = 67;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputLevel {
+    Low,
+    Ok,
+    High,
+}
+
+#[derive(Default)]
+struct InputLevelMeter {
+    last_input: Option<Instant>,
+    last_high: Option<Instant>,
+    input_db: f32,
+}
+
+impl InputLevelMeter {
+    fn update(&mut self, input_db: f32, peak: f32, now: Instant) {
+        self.last_input = Some(now);
+        self.input_db = input_db;
+        if peak >= 0.707_945_76 {
+            self.last_high = Some(now);
+        }
+    }
+
+    fn level(&self, now: Instant) -> Option<InputLevel> {
+        if now.duration_since(self.last_input?) >= Duration::from_secs(1) {
+            return None;
+        }
+        if self
+            .last_high
+            .is_some_and(|time| now.duration_since(time) < Duration::from_secs(1))
+        {
+            Some(InputLevel::High)
+        } else if self.input_db < -45.0 {
+            Some(InputLevel::Low)
+        } else {
+            Some(InputLevel::Ok)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Monitor {
     pub running: bool,
@@ -38,6 +78,7 @@ pub struct Monitor {
     pub rejected_il2p: u64,
     pub queued: usize,
     pub input_db: f32,
+    pub input_level: Option<InputLevel>,
     pub tone_offset_hz: f32,
     pub spectrum: Vec<f32>,
     pub spectrum_sequence: u64,
@@ -61,6 +102,7 @@ impl Default for Monitor {
             rejected_il2p: 0,
             queued: 0,
             input_db: -100.0,
+            input_level: None,
             tone_offset_hz: 0.0,
             spectrum: vec![-100.0; SPECTRUM_BINS],
             spectrum_sequence: 0,
@@ -223,6 +265,7 @@ impl Engine {
             queued: VecDeque::new(),
             tx: None,
             quiet_since: Instant::now(),
+            input_level_meter: InputLevelMeter::default(),
             next_slot: Instant::now(),
             random: SystemTime::now().duration_since(UNIX_EPOCH)?.subsec_nanos(),
             dropped_input: 0,
@@ -230,6 +273,7 @@ impl Engine {
         {
             let mut state = monitor.lock().expect("monitor poisoned");
             state.running = true;
+            state.input_level = None;
             state.message(format!(
                 "Started {}. Audio RX {} Hz / {} ch, TX {} Hz / {} ch. KISS 127.0.0.1:8001",
                 worker.settings.speed.label(),
@@ -248,7 +292,7 @@ impl Engine {
                 )
             });
             state.message(if worker.settings.repair_ax25 {
-                "AX.25 single-bit repair enabled (FIX_BITS 1-style, AX.25 address sanity)"
+                "AX.25 single-bit repair enabled"
             } else {
                 "AX.25 single-bit repair disabled"
             });
@@ -277,6 +321,7 @@ impl Engine {
                 state.running = false;
                 state.transmitting = false;
                 state.busy = false;
+                state.input_level = None;
                 state.clients = 0;
                 state.queued = 0;
                 state.message("Modem stopped; PTT released if the serial interface is responsive");
@@ -332,6 +377,7 @@ struct Worker {
     queued: VecDeque<Vec<u8>>,
     tx: Option<Transmission>,
     quiet_since: Instant,
+    input_level_meter: InputLevelMeter,
     next_slot: Instant,
     random: u32,
     dropped_input: u64,
@@ -383,6 +429,10 @@ impl Worker {
                 };
                 let power = block.iter().map(|x| x * x).sum::<f32>() / block.len() as f32;
                 let db = 10.0 * power.max(1e-10).log10();
+                let peak = block
+                    .iter()
+                    .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+                self.input_level_meter.update(db, peak, Instant::now());
                 if db > self.settings.squelch_db {
                     self.quiet_since = Instant::now();
                 }
@@ -416,6 +466,7 @@ impl Worker {
             if last_update.elapsed() >= Duration::from_millis(SPECTRUM_UPDATE_MS) {
                 let mut state = self.monitor.lock().expect("monitor poisoned");
                 state.clients = self.server.client_count();
+                state.input_level = self.input_level_meter.level(Instant::now());
                 state.busy = self.quiet_since.elapsed() < Duration::from_millis(200);
                 state.transmitting = self.tx.is_some();
                 state.queued = self.queued.len();
@@ -714,6 +765,30 @@ mod tests {
     use crossbeam_channel::{Sender, bounded};
     use std::{io::Read, net::TcpStream};
 
+    #[test]
+    fn input_level_reports_quiet_static_and_held_peaks() {
+        let mut meter = InputLevelMeter::default();
+        let now = Instant::now();
+        assert_eq!(meter.level(now), None);
+
+        meter.update(-60.0, 0.003, now);
+        assert_eq!(meter.level(now), Some(InputLevel::Low));
+        meter.update(-20.0, 0.3, now);
+        assert_eq!(meter.level(now), Some(InputLevel::Ok));
+
+        // Even when the average is low, a near-full-scale peak needs attention.
+        meter.update(-60.0, 0.71, now);
+        assert_eq!(meter.level(now), Some(InputLevel::High));
+        let later = now + Duration::from_millis(900);
+        meter.update(-20.0, 0.3, later);
+        assert_eq!(meter.level(later), Some(InputLevel::High));
+        assert_eq!(
+            meter.level(now + Duration::from_secs(1)),
+            Some(InputLevel::Ok)
+        );
+        assert_eq!(meter.level(later + Duration::from_secs(1)), None);
+    }
+
     fn test_worker() -> (Worker, Sender<Vec<f32>>) {
         let settings = Settings::default();
         let (sender, input) = bounded(64);
@@ -742,6 +817,7 @@ mod tests {
             queued: VecDeque::new(),
             tx: None,
             quiet_since: Instant::now(),
+            input_level_meter: InputLevelMeter::default(),
             next_slot: Instant::now(),
             random: 123,
             dropped_input: 0,

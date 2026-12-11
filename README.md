@@ -64,6 +64,12 @@ macOS do not open a separate terminal when launched from a desktop environment.
 To build a standalone executable, use `cargo build --release`; the executable is
 in Cargo's `target` release directory. No Python or browser runtime is needed.
 
+Pushing a tag such as `v0.1.0` runs the release workflow and attaches ZIPs for
+Windows x64, Linux x64, and macOS Intel and Apple Silicon to a GitHub Release.
+Tags containing `-` produce prereleases. The Windows build uses
+`RUSTFLAGS="-C target-feature=+crt-static"`; Linux and macOS builds still
+depend on system libraries. The macOS binaries are unsigned and not notarized.
+
 ## Using the modem
 
 1. Select the radio interface's **Input** and **Output** in the top bar. The
@@ -84,6 +90,23 @@ in Cargo's `target` release directory. No Python or browser runtime is needed.
    will defer transmission; the waterfall itself is not a squelch control.
 6. Set transmit audio/deviation using your radio/interface's prescribed method.
    A TX level of 0.35 is only a starting point, not a calibrated deviation.
+
+The **DCD** light beside ONLINE is red when the existing audio-level carrier
+sense is busy and gray when clear. It follows the Busy threshold and its 200 ms
+hold; it is not a packet detector. DCD is unavailable while stopped or when
+audio input has gone stale. Clear does not guarantee transmission: RX-only,
+transmit activity, persistence and KISS full-duplex also affect TX.
+Set the threshold above idle static but below packet audio; if static and
+packets overlap in level, this simple carrier sense cannot reliably distinguish
+them.
+
+The **Input** indicator includes all received audio, including idle static:
+LOW means the latest block's average is below -45 dBFS, HIGH means a sample
+reached -3 dBFS or higher within the last second, and OK means neither warning
+applies. These are level guidelines, not a signal-to-noise or decode-quality
+measurement. Squelched silence can show LOW, and OK cannot rule out clipping
+earlier in the audio path. Use actual packet audio to set levels and leave
+headroom for peaks. No input level is shown while stopped or if input goes stale.
 
 ### GPNG and SignaLink USB
 

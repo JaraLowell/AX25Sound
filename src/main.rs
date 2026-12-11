@@ -9,7 +9,9 @@ mod engine;
 use anyhow::{Result, bail};
 use ax25sound::config::{PttLine, Settings, Speed, TxFormat, settings_path};
 use eframe::egui::{self, Color32, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
-use engine::{Engine, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SPECTRUM_UPDATE_MS, SharedMonitor};
+use engine::{
+    Engine, InputLevel, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SPECTRUM_UPDATE_MS, SharedMonitor,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -161,7 +163,8 @@ impl ModemApp {
         }
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, running: bool) {
+    fn controls(&mut self, ui: &mut egui::Ui, state: &Monitor) {
+        let running = state.running;
         ui.horizontal_wrapped(|ui| {
             ui.heading(RichText::new("AX25Sound").color(Color32::from_rgb(90, 210, 230)));
             ui.label("PACKET MODEM");
@@ -182,6 +185,22 @@ impl ModemApp {
                 } else {
                     Color32::GRAY
                 }),
+            );
+            let (dcd_color, dcd_label) = if !running || state.input_level.is_none() {
+                (Color32::DARK_GRAY, "DCD --")
+            } else if state.busy {
+                (Color32::LIGHT_RED, "DCD BUSY")
+            } else {
+                (Color32::GRAY, "DCD CLEAR")
+            };
+            ui.horizontal(|ui| {
+                let (light, _) = ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
+                ui.painter().circle_filled(light.center(), 4.0, dcd_color);
+                ui.label(dcd_label);
+            })
+            .response
+            .on_hover_text(
+                "Audio-level carrier sense using Busy threshold and a 200 ms hold. CLEAR does not guarantee a safe or immediate transmission; RX-only, TX, persistence and KISS full-duplex also affect transmission.",
             );
             ui.separator();
             ui.label("KISS TCP 127.0.0.1:8001 | port 0");
@@ -272,7 +291,21 @@ impl ModemApp {
         ui.horizontal(|ui| {
             ui.label("INPUT SPECTRUM / WATERFALL");
             ui.separator();
-            ui.label(format!("{:.0} dBFS", state.input_db));
+            let (level_text, level_color) = match state.input_level {
+                Some(InputLevel::Low) if state.running => ("LOW", Color32::LIGHT_RED),
+                Some(InputLevel::Ok) if state.running => ("OK", Color32::LIGHT_GREEN),
+                Some(InputLevel::High) if state.running => ("HIGH", Color32::LIGHT_RED),
+                _ => ("--", Color32::GRAY),
+            };
+            if state.running && state.input_level.is_some() {
+                ui.label(format!("{:.0} dBFS", state.input_db));
+            } else {
+                ui.label("-- dBFS");
+            }
+            ui.colored_label(level_color, format!("Input {level_text}"))
+                .on_hover_text(
+                    "LOW: average below -45 dBFS (including squelched silence). HIGH: a peak reached -3 dBFS, held for 1 second. OK only indicates level, not signal quality or freedom from upstream distortion. Static counts too.",
+                );
             if self.settings.speed == Speed::Hf300 {
                 ui.label(format!("AFSK offset {:+.0} Hz", state.tone_offset_hz));
             }
@@ -395,7 +428,7 @@ impl eframe::App for ModemApp {
             self.stop();
         }
         let before = self.settings.clone();
-        egui::TopBottomPanel::top("controls").show(ctx, |ui| self.controls(ui, state.running));
+        egui::TopBottomPanel::top("controls").show(ctx, |ui| self.controls(ui, &state));
         if before != self.settings && !self.load_failed {
             self.dirty_since = Some(Instant::now());
         }
@@ -435,7 +468,9 @@ impl eframe::App for ModemApp {
                             "TX idle"
                         },
                     );
-                    ui.label(if state.busy {
+                    ui.label(if !state.running || state.input_level.is_none() {
+                        "Channel unknown"
+                    } else if state.busy {
                         "Channel BUSY"
                     } else {
                         "Channel clear"
