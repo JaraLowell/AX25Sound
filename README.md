@@ -1,0 +1,260 @@
+# AX25Sound
+
+A native Rust sound-card **packet-radio modem**, with a Soundmodem-style
+spectrum/waterfall display. This is an original implementation.
+
+## Current milestone
+
+- 1200 baud AFSK: 1200/2200 Hz (VHF/UHF, default).
+- 300 baud AFSK: 1600/1800 Hz (HF).
+- 300-baud receive tracks a shared tone-frequency offset up to +/-100 Hz.
+- AX.25 HDLC framing, bit stuffing, NRZI and CRC-16/X.25 verification.
+- Optional single-symbol AX.25 repair, enabled by default, with CRC and
+  connected-mode AX.25 address sanity checks.
+- Selectable **IL2P+CRC** transmit and automatic AX.25/IL2P+CRC receive.
+- Five parallel tone-energy slicers to handle mark/space imbalance, with
+  independent clock recovery and duplicate suppression.
+- Bidirectional **KISS TCP at `127.0.0.1:8001`, KISS port 0**.
+- Native UI with input/output device selection, audio-channel selection, serial
+  RTS/DTR PTT, polarity, TX level, and a live 0-4 kHz spectrum/waterfall.
+- Half-duplex p-persistent CSMA, configurable busy threshold, TX delay/tail,
+  persistence and slot time. TX delay and tail use HDLC flags for AX.25 or
+  alternating-tone preamble/tail for IL2P.
+- Settings saved automatically after edits and recalled on restart.
+- Receive-only mode for WebSDR/virtual-cable testing, with no output stream or
+  serial PTT opened.
+
+**The goal is AX.25 radio packet reception**
+There is no 2400/4800 PSK or 9600 G3RUH mode. The focus is 300-baud HF AFSK
+(including LSB operation) and 1200-baud FM packet on bands such as 10 m and 2 m.
+
+There are deliberately no APRS services, digipeater, beacon, IGate, callsign
+configuration, or connected-mode AX.25 session engine. Connected-mode I, S and U
+frames are carried unchanged; your KISS host handles connections, addressing,
+retries and routing. The modem does not interpret APRS or reject a frame based
+on its information field.
+
+## Build and run
+
+Install stable Rust with Cargo. Windows requires the MSVC C++ build tools and
+Windows SDK. On Debian/Ubuntu, install the native audio, serial and windowing
+development libraries first:
+
+```sh
+sudo apt-get install build-essential pkg-config libasound2-dev libudev-dev \
+  libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev \
+  libwayland-dev libgl1-mesa-dev
+```
+
+macOS requires the Xcode command line tools. Linux and macOS are intended targets
+but have not been locally verified on the initial Windows development machine.
+
+```text
+cargo run --release
+cargo run -- --list-devices
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
+```
+
+Windows release builds use the GUI subsystem so starting the app does not open a
+console window. Consequently, `--help` and `--list-devices` output is only
+visible in a console build, such as `cargo run` without `--release`. Linux and
+macOS do not open a separate terminal when launched from a desktop environment.
+
+To build a standalone executable, use `cargo build --release`; the executable is
+in Cargo's `target` release directory. No Python or browser runtime is needed.
+
+## Using the modem
+
+1. Select the radio interface's **Input** and **Output** in the top bar. The
+   default mode is 1200 baud. Device changes require stopping the modem.
+2. Select a serial PTT port and RTS or DTR if your interface needs it. Choose
+   **None / radio VOX** only for an interface that keys the transmitter itself.
+   The serial port is used for control lines, not CAT commands or serial KISS.
+3. If necessary, expand **Modem settings**. Input/output channel numbers are
+   zero-based: 0 is usually left, 1 right. Input channels are not averaged;
+   only the selected output channel carries audio. Choose the correct channel
+   for your interface.
+4. Press **Start modem**. Connect your packet application to KISS TCP
+   `127.0.0.1`, port `8001`, channel/port `0`. The listener is available only
+   while the modem is running. It is intentionally not exposed to the LAN.
+5. Adjust radio receive audio to avoid clipping. The dBFS display measures
+   received audio level. Set **Busy threshold** above the idle noise floor but
+   below real packet signals. A continuous noise signal above this threshold
+   will defer transmission; the waterfall itself is not a squelch control.
+6. Set transmit audio/deviation using your radio/interface's prescribed method.
+   A TX level of 0.35 is only a starting point, not a calibrated deviation.
+
+### GPNG and SignaLink USB
+
+- In AX25Sound, choose the SignaLink's USB audio input and output and set
+  **PTT = None / radio VOX**. The SignaLink keys the radio from transmit audio;
+  no serial control line is normally required. Adjust its RX/TX/DLY controls
+  according to the interface/radio documentation.
+- In GPNG's modem settings, select **KISS over TCP**, host **127.0.0.1**,
+  TCP port **8001**, KISS port **0**. GPNG's existing KISS transport is compatible;
+  no client code changes are required. Its default TCP port may differ, so set
+  8001 explicitly. GPNG continues to own AX.25 connections and retries.
+- Start with **TX AX.25**. Select **TX IL2P+CRC** only when the modem at the
+  other radio supports that format, including the trailing CRC.
+
+Tone polarity is detected automatically for IL2P reception. AX.25 NRZI also
+tolerates swapped mark/space. Avoid browser/OS speech noise suppression and
+audio enhancements when possible: these can damage packet signals.
+
+The waterfall shows live received audio, newest at the top, approximately 15
+rows/second when the UI is keeping up. Amber markers show the active AFSK
+frequencies; at 300 baud they follow the estimated receive offset, up to
++/-100 Hz (receive only; TX remains at 1600/1800 Hz). The display floor adjusts
+visualization only.
+The waterfall stretches to the full 0-4 kHz frequency axis independently of
+panel height, so its horizontal positions match the spectrum above it.
+
+Each received frame also gets an ASCII monitor line below its byte-count/KISS
+summary. AX.25 addresses appear as `SOURCE>DESTINATION,DIGIPEATER`, with SSIDs
+and `*` on digipeaters marked as already repeated. Printable ASCII is shown
+directly; CR/LF/tab are escaped as `\r`, `\n`, `\t`, backslashes as `\\`, and
+other bytes as `\xNN`. Binary data cannot introduce fake log lines.
+The displayed body includes control/PID bytes: the modem does not guess the
+negotiated modulo-8/128 control length of a connected session. Unrecognized or
+truncated AX.25 headers are explicitly labeled and shown as escaped raw bytes.
+This display works for AX.25 and IL2P+CRC reception and never changes KISS data.
+
+**Radio safety:** initial launch is stopped, even when settings were restored.
+No frame is transmitted until a KISS host submits one. Test first with the radio
+disconnected or using an appropriate dummy load. Operating-system/USB drivers
+may briefly toggle RTS/DTR on serial open/close; software cannot guarantee
+glitch-free PTT with every adapter. Verify polarity and cabling before use.
+Stop/exit aborts queued transmissions and releases PTT on a best-effort basis.
+Hardware failure or process termination may prevent release: retain a physical
+way to disable TX. No test-tone or unattended beacon is generated by this app.
+RX-only mode is a software transmit lockout, not a substitute for disconnecting
+radio hardware during initial setup.
+
+## AX.25 single-bit repair
+
+**Modem settings > AX.25 single-bit repair** is enabled by default,
+including when loading older settings without this option. Stop the modem to
+change it; the choice is saved and recalled.
+
+An unmodified CRC-valid frame is always accepted first. Otherwise, the receiver
+retries one inverted **raw demodulated symbol**, before NRZI decoding and
+destuffing, One symbol inversion normally changes two adjacent NRZI-decoded
+bits, not just one payload bit. The initial NRZI reference and final buffered
+symbol are included in the candidate search. CRC-suffix filtering avoids
+re-decoding the entire packet for every candidate.
+
+A repaired candidate must have whole bytes, a matching original AX.25 FCS,
+and sane AX.25 addresses: 2-10 seven-byte addresses, uppercase letters/digits
+in callsigns (spaces allowed after the first character), and a control
+field. There are no APRS PID, control-type or printable-payload restrictions.
+Binary I/S/U traffic, digipeaters and extended-mode controls are preserved.
+These additional checks apply only to repaired candidates, not clean frames.
+Accepted bytes go to KISS without FCS, exactly like an unrepaired frame.
+
+The UI counts **AX.25 repaired** separately from IL2P FEC and marks repaired
+packets in the receive log. Bad FCS counts the central slicer's initial failed
+checks, including frames subsequently repaired. Accepted/repaired counts are
+deduplicated across the five slicers.
+
+This is not FEC and does not guarantee recovery of every single-symbol error:
+damaged flags, aborts or lost synchronization can prevent buffering a frame.
+There is no multi-symbol retry, insertion/deletion search, or passing of
+CRC-invalid frames. CRC-16 plus address sanity reduces false acceptance but
+cannot eliminate it; disable repair for strict unmodified-CRC-only AX.25 RX.
+
+## IL2P+CRC
+
+The implementation follows [IL2P specification v0.6](https://tarpn.net/t/il2p/il2p.html):
+sync-word detection (up to one wrong sync bit), per-block scrambling, Reed-Solomon
+FEC, and the trailing AX.25 CRC protected by four Hamming(7,4) codewords.
+Header parity corrects one erroneous byte; maximum-FEC payload blocks correct
+up to eight erroneous bytes per block. The CRC is checked after reconstructing
+the original AX.25 bytes; a failed check never produces a KISS frame.
+
+TX uses type 0 transparent encapsulation with maximum FEC, preserving every
+byte, including digipeater addresses and extended-mode AX.25 controls. This
+limits IL2P TX frames to **1023 bytes without FCS**; oversized KISS TX frames are
+rejected and logged, never silently downgraded to another format. Type 0 has
+more overhead than type 1 compressed addressing. RX supports both type 0 and
+type 1, including I/S/U frames. TX retains the deployed maximum-FEC header bit
+for older compatible decoders. RX also recognizes v0.6 reserved-bit-zero
+maximum FEC and older baseline-FEC frames **when they carry a valid CRC**.
+
+CRC-less legacy IL2P is intentionally not accepted. The UI shows accepted IL2P,
+FEC-recovered frames, corrected RS symbols and rejected IL2P candidates.
+Rejections can include false sync matches in noise. Bad-FCS/rejection counters
+refer to the central slicer; accepted frames may come from any of the five
+slicers. Duplicate suppression spans four symbols only, so legitimate
+retransmissions remain visible.
+
+KISS is independent of on-air FEC: GPNG always receives normal AX.25 KISS data.
+FX.25 is another on-air FEC format, not a KISS feature; it is not required for
+our AX.25/IL2P link, but would be needed to recover an FX.25 peer's protected
+frames using its parity.
+
+## KISS behavior
+
+KISS data contains AX.25 bytes **without FCS**. The modem adds/removes the radio
+FCS. It preserves binary payloads, including KISS-escaped `C0` and `DB` bytes.
+Receive frames are broadcast to all connected clients; any client may submit TX.
+Limits are 8 clients, 2048 bytes per AX.25 radio frame (excluding FCS), and 32 pending
+TX frames. A full TX queue rejects the new frame and reports an error in the UI;
+KISS itself has no delivery acknowledgement. Do not have multiple hosts manage
+the same connected-mode link.
+
+Supported KISS parameters: TXDELAY (1), PERSIST (2), SLOTTIME (3), TXTAIL (4),
+and FULLDUPLEX (5). Time bytes use the standard 10 ms units. Zero slot time and
+non-boolean duplex values are rejected. Commands affect the current session,
+not the saved UI defaults. Full duplex bypasses carrier sensing and enables
+receive processing during TX; use it only with suitable hardware.
+
+Other ports, hardware-specific commands, and RETURN are rejected and logged;
+malformed/unsupported client traffic disconnects that client. Slow clients with
+more than 128 KiB of unread receive data are disconnected and logged. Audio
+overruns reset receive synchronization and are logged. TX underruns or stream
+failures stop the modem instead of reporting a damaged transmission as sent.
+
+## Settings
+
+No hand-written configuration is required. Hover over the settings indicator
+in the footer for the actual location. Typical locations:
+
+- Windows: `%APPDATA%\AX25Sound\AX25Sound\config\settings.json`
+- Linux: `~/.config/ax25sound/settings.json`
+- macOS: `~/Library/Application Support/org.AX25Sound.AX25Sound/settings.json`
+
+Settings are serialized to a temporary file in the same directory, flushed, and
+replaced atomically. Changes are saved after a one-second pause, before Start,
+and on normal exit if pending. Read/write failures are shown in the UI. An
+invalid config is not silently overwritten: explicitly select the offered
+defaults action to replace it. Missing selected devices cause an error rather
+than silently switching to a different radio interface. Selecting "System
+default" explicitly follows the operating system's default device.
+Device selections are stored by OS-reported name. If several devices have an
+identical name, rename them in the OS sound settings or select System default;
+ambiguous named selections are rejected rather than choosing an arbitrary one.
+
+## Validation and next milestones
+
+Automated tests cover CRC against a known vector, HDLC stuffing and corruption,
+300/1200-baud AFSK with noise/DC offset and +/-500 ppm sample-clock mismatch at
+8/44.1/48/96/192 kHz, 300-baud offset estimation and shifted-frame reception,
+TCP KISS fragmentation/escaping, audio-to-KISS integration, TX carrier
+deferral/playback drain, settings replacement/reload, and waterfall tone
+location. IL2P tests include the independent specification's I/S/U examples,
+header and payload RS correction up to their stated limits, Hamming CRC
+correction, bad/missing CRC rejection, reversed tone polarity, format
+auto-detection, and delivery to a real local KISS socket. Receive-only TX
+rejection and IL2P size limits are also tested.
+AX.25 repair tests cover raw-symbol errors in addresses, data and FCS, stuffing
+boundaries, reference/end symbols, disabled mode, excess errors, connected-mode
+address sanity, binary I/S/U and extended controls, maximum-size frames, decoder
+resets, and deduplicated repaired audio delivery through a real KISS socket.
+The optimized search is compared with exhaustive single-symbol retry on a
+stuffed test frame.
+
+The synthetic diversity comparison uses identical packets with tone imbalance,
+additive noise and a narrowband interfering carrier. It verifies that the new
+receiver recovers more cases than this project's original single-slicer
+receiver, without losing any of that receiver's successes in that test set.
