@@ -64,9 +64,11 @@ macOS do not open a separate terminal when launched from a desktop environment.
 To build a standalone executable, use `cargo build --release`; the executable is
 in Cargo's `target` release directory. No Python or browser runtime is needed.
 
-Pushing a tag such as `v0.1.0` runs the release workflow and attaches ZIPs for
+Pushing a tag such as `v0.1.0` or `0.1.0` runs the release workflow and attaches ZIPs for
 Windows x64, Linux x64, and macOS Intel and Apple Silicon to a GitHub Release.
-Tags containing `-` produce prereleases. The Windows build uses
+The Release workflow can also be run manually with an existing tag to rebuild
+its ZIPs. Tags containing `-` produce prereleases; existing prereleases remain
+prereleases when rebuilt. The Windows build uses
 `RUSTFLAGS="-C target-feature=+crt-static"`; Linux and macOS builds still
 depend on system libraries. The macOS binaries are unsigned and not notarized.
 
