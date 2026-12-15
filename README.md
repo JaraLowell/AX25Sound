@@ -169,7 +169,7 @@ Tone polarity is detected automatically for IL2P reception. AX.25 NRZI also
 tolerates swapped mark/space. Avoid browser/OS speech noise suppression and
 audio enhancements when possible: these can damage packet signals.
 
-The waterfall shows live received audio, newest at the top, approximately 15
+The waterfall shows live received audio, newest at the top, approximately 13
 rows/second when the UI is keeping up. Amber markers in a compact bar above
 the waterfall show the active AFSK
 frequencies; at 300 baud they follow the estimated receive offset, up to
@@ -177,8 +177,14 @@ frequencies; at 300 baud they follow the estimated receive offset, up to
 visualization only.
 The waterfall has a fixed height of 140 logical pixels and stretches to the
 full 0-4 kHz frequency axis, aligned with the tone-marker bar above it.
-It keeps 140 history rows (about nine seconds), with one update per logical
+It keeps 140 history rows (about ten seconds), with one update per logical
 pixel vertically rather than squeezing a taller history into the strip.
+Only the newest texture row is uploaded to the GPU; history scrolls by changing
+texture coordinates rather than uploading the full image. Automatic GUI refresh
+is every 75 ms while running and every 250 ms while stopped; user interactions
+can repaint immediately, but waterfall uploads remain limited to once per 75 ms.
+These display limits do not slow audio processing, decoding, DCD or receive
+frequency tracking.
 The packet log below uses the remaining window space, growing as the window
 gets taller.
 The default window content area is 993 x 634 logical pixels and remains resizable.

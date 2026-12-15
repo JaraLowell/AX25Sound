@@ -9,9 +9,7 @@ mod engine;
 use anyhow::{Result, bail};
 use ax25sound::config::{PttLine, Settings, Speed, TxFormat, settings_path};
 use eframe::egui::{self, Color32, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
-use engine::{
-    Engine, InputLevel, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SPECTRUM_UPDATE_MS, SharedMonitor,
-};
+use engine::{Engine, InputLevel, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SharedMonitor};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -19,6 +17,8 @@ use std::{
 };
 
 const WATERFALL_ROWS: usize = 140;
+const WATERFALL_INTERVAL: Duration = Duration::from_millis(75);
+const IDLE_INTERVAL: Duration = Duration::from_millis(250);
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -75,8 +75,9 @@ struct ModemApp {
     devices: audio::Devices,
     monitor: SharedMonitor,
     engine: Option<Engine>,
-    waterfall: Vec<Color32>,
     texture: Option<TextureHandle>,
+    waterfall_row: usize,
+    last_waterfall_update: Option<Instant>,
     spectrum_sequence: u64,
     waterfall_floor: f32,
     error: Option<String>,
@@ -97,8 +98,9 @@ impl ModemApp {
             devices: audio::Devices::default(),
             monitor,
             engine: None,
-            waterfall: vec![Color32::BLACK; SPECTRUM_BINS * WATERFALL_ROWS],
             texture: None,
+            waterfall_row: 0,
+            last_waterfall_update: None,
             spectrum_sequence: 0,
             waterfall_floor: -65.0,
             error,
@@ -287,6 +289,40 @@ impl ModemApp {
         }
     }
 
+    fn update_waterfall(&mut self, ctx: &egui::Context, state: &Monitor, now: Instant) {
+        if state.spectrum_sequence == self.spectrum_sequence
+            || self
+                .last_waterfall_update
+                .is_some_and(|last| now.duration_since(last) < WATERFALL_INTERVAL)
+        {
+            return;
+        }
+        let texture = self.texture.get_or_insert_with(|| {
+            ctx.load_texture(
+                "waterfall",
+                egui::ColorImage::new([SPECTRUM_BINS, WATERFALL_ROWS], Color32::BLACK),
+                TextureOptions::LINEAR,
+            )
+        });
+        // Store history in a ring so only the newest row crosses to the GPU.
+        self.waterfall_row = (self.waterfall_row + WATERFALL_ROWS - 1) % WATERFALL_ROWS;
+        let pixels = state
+            .spectrum
+            .iter()
+            .map(|db| waterfall_color(((db - self.waterfall_floor) / 65.0).clamp(0.0, 1.0)))
+            .collect();
+        texture.set_partial(
+            [0, self.waterfall_row],
+            egui::ColorImage {
+                size: [SPECTRUM_BINS, 1],
+                pixels,
+            },
+            TextureOptions::LINEAR,
+        );
+        self.spectrum_sequence = state.spectrum_sequence;
+        self.last_waterfall_update = Some(now);
+    }
+
     fn waterfall(&mut self, ui: &mut egui::Ui, state: &Monitor) {
         ui.horizontal_wrapped(|ui| {
             ui.label("INPUT WATERFALL");
@@ -375,38 +411,26 @@ impl ModemApp {
                 Stroke::new(1.0_f32, Color32::from_rgb(240, 180, 60)),
             );
         }
-        if state.spectrum_sequence != self.spectrum_sequence {
-            let length = self.waterfall.len();
-            self.waterfall
-                .copy_within(0..length - SPECTRUM_BINS, SPECTRUM_BINS);
-            for (pixel, db) in self.waterfall[..SPECTRUM_BINS]
-                .iter_mut()
-                .zip(&state.spectrum)
-            {
-                *pixel = waterfall_color(((db - self.waterfall_floor) / 65.0).clamp(0.0, 1.0));
-            }
-            self.spectrum_sequence = state.spectrum_sequence;
-            let image = egui::ColorImage {
-                size: [SPECTRUM_BINS, WATERFALL_ROWS],
-                pixels: self.waterfall.clone(),
-            };
-            if let Some(texture) = &mut self.texture {
-                texture.set(image, TextureOptions::LINEAR);
-            } else {
-                self.texture = Some(ui.ctx().load_texture(
-                    "waterfall",
-                    image,
-                    TextureOptions::LINEAR,
-                ));
-            }
-        }
+        self.update_waterfall(ui.ctx(), state, Instant::now());
         let height = WATERFALL_ROWS as f32;
         if let Some(texture) = &self.texture {
-            ui.add(
-                egui::Image::new(texture)
-                    .maintain_aspect_ratio(false)
-                    .fit_to_exact_size(Vec2::new(width, height)),
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+            let split_y = rect.top() + (WATERFALL_ROWS - self.waterfall_row) as f32;
+            let split_v = self.waterfall_row as f32 / WATERFALL_ROWS as f32;
+            ui.painter().image(
+                texture.id(),
+                egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), split_y)),
+                egui::Rect::from_min_max(egui::pos2(0.0, split_v), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
             );
+            if self.waterfall_row != 0 {
+                ui.painter().image(
+                    texture.id(),
+                    egui::Rect::from_min_max(egui::pos2(rect.left(), split_y), rect.max),
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, split_v)),
+                    Color32::WHITE,
+                );
+            }
         } else {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
             ui.painter()
@@ -523,7 +547,11 @@ impl eframe::App for ModemApp {
         {
             self.save();
         }
-        ctx.request_repaint_after(Duration::from_millis(SPECTRUM_UPDATE_MS));
+        ctx.request_repaint_after(if state.running {
+            WATERFALL_INTERVAL
+        } else {
+            IDLE_INTERVAL
+        });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -587,12 +615,84 @@ mod tests {
             devices: audio::Devices::default(),
             monitor: Arc::new(Mutex::new(Monitor::default())),
             engine: None,
-            waterfall: vec![Color32::BLACK; SPECTRUM_BINS * WATERFALL_ROWS],
             texture: Some(texture),
+            waterfall_row: 0,
+            last_waterfall_update: None,
             spectrum_sequence: 0,
             waterfall_floor: -65.0,
             error: None,
         }
+    }
+
+    #[test]
+    fn waterfall_uploads_one_row_and_preserves_history_across_wraps() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let texture_id = app.texture.as_ref().unwrap().id();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let start = Instant::now();
+        let mut stored_rows = [Color32::BLACK; WATERFALL_ROWS];
+        let mut history = std::collections::VecDeque::new();
+        for index in 0..WATERFALL_ROWS + 3 {
+            let db = -65.0 + (index % 65) as f32;
+            let color = waterfall_color((db + 65.0) / 65.0);
+            let state = Monitor {
+                spectrum: vec![db; SPECTRUM_BINS],
+                spectrum_sequence: index as u64 + 1,
+                ..Monitor::default()
+            };
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                app.update_waterfall(ctx, &state, start + WATERFALL_INTERVAL * index as u32);
+            });
+            assert_eq!(output.textures_delta.set.len(), 1);
+            let (id, delta) = &output.textures_delta.set[0];
+            assert_eq!(*id, texture_id);
+            assert_eq!(delta.pos, Some([0, app.waterfall_row]));
+            assert_eq!(delta.image.size(), [SPECTRUM_BINS, 1]);
+            let egui::ImageData::Color(image) = &delta.image else {
+                panic!("expected a colour row");
+            };
+            assert!(image.pixels.iter().all(|pixel| *pixel == color));
+            stored_rows[app.waterfall_row] = color;
+            history.push_front(color);
+            history.truncate(WATERFALL_ROWS);
+            for (age, expected) in history.iter().enumerate() {
+                assert_eq!(
+                    stored_rows[(app.waterfall_row + age) % WATERFALL_ROWS],
+                    *expected,
+                    "row {index}, age {age}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn waterfall_limits_uploads_during_interaction_and_ignores_unchanged_spectra() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let start = Instant::now();
+        let mut state = Monitor {
+            spectrum_sequence: 1,
+            ..Monitor::default()
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.update_waterfall(ctx, &state, start);
+        });
+        state.spectrum_sequence = 2;
+        let early = ctx.run(egui::RawInput::default(), |ctx| {
+            app.update_waterfall(ctx, &state, start + Duration::from_millis(74));
+        });
+        assert!(early.textures_delta.set.is_empty());
+        assert_eq!(app.spectrum_sequence, 1);
+        let due = ctx.run(egui::RawInput::default(), |ctx| {
+            app.update_waterfall(ctx, &state, start + Duration::from_millis(75));
+        });
+        assert_eq!(due.textures_delta.set.len(), 1);
+        assert_eq!(app.spectrum_sequence, 2);
+        let unchanged = ctx.run(egui::RawInput::default(), |ctx| {
+            app.update_waterfall(ctx, &state, start + Duration::from_millis(150));
+        });
+        assert!(unchanged.textures_delta.set.is_empty());
     }
 
     #[test]
@@ -647,6 +747,7 @@ mod tests {
     fn waterfall_keeps_fixed_height_and_full_width_while_log_grows() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
+        app.waterfall_row = 1;
         let texture_id = app.texture.as_ref().unwrap().id();
         let mut previous_log_height = 0.0;
         for (height, speed, offset) in [
@@ -655,6 +756,7 @@ mod tests {
             (900.0, Speed::Hf300, -85.0),
         ] {
             app.settings.speed = speed;
+            app.last_waterfall_update = None;
             let state = Monitor {
                 tone_offset_hz: offset,
                 spectrum_sequence: app.spectrum_sequence + 1,
@@ -701,7 +803,8 @@ mod tests {
                 .rev()
                 .find(|(id, _)| *id == texture_id)
                 .expect("updated waterfall texture");
-            assert_eq!(texture_update.1.image.size(), [SPECTRUM_BINS, 140]);
+            assert_eq!(texture_update.1.image.size(), [SPECTRUM_BINS, 1]);
+            assert_eq!(texture_update.1.pos, Some([0, app.waterfall_row]));
             assert_eq!(markers.len(), 2);
             for (marker, hz) in markers.iter().zip([speed.tones().0, speed.tones().1]) {
                 let expected_x =
@@ -745,6 +848,12 @@ mod tests {
                 .map(|vertex| vertex.pos.y)
                 .fold(f32::NEG_INFINITY, f32::max);
             assert!((bottom - top - 140.0).abs() <= 1.0, "height {height}");
+            for vertex in &mesh.vertices {
+                let expected_y =
+                    top + vertex.uv.y * WATERFALL_ROWS as f32 - app.waterfall_row as f32;
+                let distance = vertex.pos.y - expected_y;
+                assert!(distance.abs() <= 1.0 || (distance - WATERFALL_ROWS as f32).abs() <= 1.0);
+            }
             assert!(log_bounds.top() > bottom);
             assert!(log_bounds.height() > previous_log_height);
             previous_log_height = log_bounds.height();
