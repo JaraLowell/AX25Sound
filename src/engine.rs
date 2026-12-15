@@ -122,6 +122,10 @@ impl RxAudioWindow {
     }
 }
 
+fn packet_audio_level(dbfs: f32) -> u8 {
+    ((dbfs + 45.0) * (30.0 / 45.0)).clamp(0.0, 30.0).round() as u8
+}
+
 #[derive(Clone)]
 pub struct Monitor {
     pub running: bool,
@@ -141,7 +145,6 @@ pub struct Monitor {
     pub input_peak_db: f32,
     pub input_level: Option<InputLevel>,
     pub dcd_threshold: u8,
-    pub dcd_quality: f32,
     pub dcd_valid: bool,
     pub rx_bandpass: bool,
     pub tone_offset_hz: f32,
@@ -170,7 +173,6 @@ impl Default for Monitor {
             input_peak_db: -100.0,
             input_level: None,
             dcd_threshold: Settings::default().dcd_threshold,
-            dcd_quality: 0.0,
             dcd_valid: false,
             rx_bandpass: false,
             tone_offset_hz: 0.0,
@@ -346,7 +348,6 @@ impl Engine {
             state.input_level = None;
             state.dcd_threshold = worker.settings.dcd_threshold;
             state.dcd_valid = false;
-            state.dcd_quality = 0.0;
             state.rx_bandpass = worker.settings.rx_bandpass;
             state.message(if worker.settings.rx_bandpass {
                 "RX band-pass enabled (decoder only)"
@@ -412,7 +413,6 @@ impl Engine {
                 state.busy = false;
                 state.input_level = None;
                 state.dcd_valid = false;
-                state.dcd_quality = 0.0;
                 state.clients = 0;
                 state.queued = 0;
                 state.message("Modem stopped; PTT released if the serial interface is responsive");
@@ -515,7 +515,7 @@ impl Worker {
         block: &[f32],
         threshold: u8,
         messages: &mut Vec<String>,
-    ) -> Result<f32> {
+    ) -> Result<()> {
         if !self.input_fresh() {
             self.reset_dcd()?;
         }
@@ -544,14 +544,16 @@ impl Worker {
                 let mut state = self.monitor.lock().expect("monitor poisoned");
                 state.rx_frames += 1;
                 state.message(format!(
-                    "RX {}{} {} bytes -> KISS port 0 | audio avg {average:.1} / peak {peak:.1} dBFS (100 ms)",
+                    "RX {}{} {} bytes -> KISS port 0 | audio level avg {} / peak {} (0-30, 100 ms)",
                     self.demod.last_format.label(),
                     if self.demod.last_repaired {
                         " [single-bit repaired]"
                     } else {
                         ""
                     },
-                    frame.len()
+                    frame.len(),
+                    packet_audio_level(average),
+                    packet_audio_level(peak)
                 ));
                 state.message(frame_ascii(&frame));
             }
@@ -559,12 +561,11 @@ impl Worker {
         if quality >= f32::from(threshold) {
             self.quiet_since = Instant::now();
         }
-        Ok(quality)
+        Ok(())
     }
 
     fn run(&mut self) -> Result<()> {
         let mut last_update = Instant::now();
-        let mut dcd_quality = 0.0_f32;
         while !self.stop.load(Ordering::Acquire) {
             if self.health.failed.load(Ordering::Acquire) {
                 let details: Vec<_> = self.errors.try_iter().collect();
@@ -610,8 +611,7 @@ impl Worker {
                 let Ok(block) = self.input.try_recv() else {
                     break;
                 };
-                dcd_quality =
-                    dcd_quality.max(self.receive_block(&block, dcd_threshold, &mut messages)?);
+                self.receive_block(&block, dcd_threshold, &mut messages)?;
             }
             for message in messages {
                 self.message(message);
@@ -623,8 +623,6 @@ impl Worker {
                 state.input_level = self.input_level_meter.level(Instant::now());
                 state.input_peak_db = self.input_level_meter.peak_db(Instant::now());
                 state.dcd_valid = self.input_fresh() && (self.tx.is_none() || self.duplex);
-                state.dcd_quality = if state.dcd_valid { dcd_quality } else { 0.0 };
-                dcd_quality = 0.0;
                 state.busy = self.channel_busy();
                 state.transmitting = self.tx.is_some();
                 state.queued = self.queued.len();
@@ -1039,6 +1037,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packet_audio_level_maps_and_clamps_dbfs_to_thirty_steps() {
+        for (dbfs, expected) in [
+            (-100.0, 0),
+            (-45.0, 0),
+            (-22.5, 15),
+            (-15.3, 20),
+            (-9.6, 24),
+            (0.0, 30),
+            (6.0, 30),
+        ] {
+            assert_eq!(packet_audio_level(dbfs), expected, "{dbfs} dBFS");
+        }
+    }
+
     fn test_worker() -> (Worker, Sender<Vec<f32>>) {
         let settings = Settings::default();
         let (sender, input) = bounded(64);
@@ -1144,13 +1157,7 @@ mod tests {
             } else {
                 modulate_packet(frame, &worker.settings, 48_000).unwrap()
             };
-            let amplitude = if repaired {
-                0.5
-            } else {
-                worker.settings.tx_level
-            };
-            let expected_peak = 20.0 * amplitude.log10();
-            let expected_average = expected_peak - 10.0 * 2.0_f32.log10();
+            let (expected_average, expected_peak) = if repaired { (24, 26) } else { (22, 24) };
             let mut audio = vec![0.9; 9600];
             audio.extend(samples);
             audio.extend(vec![0.9; crate::audio::BLOCK * 2]);
@@ -1182,18 +1189,18 @@ mod tests {
                 let summary = state
                     .log
                     .iter()
-                    .find(|message| message.contains(" bytes -> KISS port 0 | audio avg "))
+                    .find(|message| message.contains(" bytes -> KISS port 0 | audio level avg "))
                     .expect("RX summary includes audio levels");
-                let (_, levels) = summary.split_once(" | audio avg ").unwrap();
+                let (_, levels) = summary.split_once(" | audio level avg ").unwrap();
                 let (average, peak) = levels.split_once(" / peak ").unwrap();
-                let average: f32 = average.parse().unwrap();
-                let peak: f32 = peak
-                    .strip_suffix(" dBFS (100 ms)")
+                let average: u8 = average.parse().unwrap();
+                let peak: u8 = peak
+                    .strip_suffix(" (0-30, 100 ms)")
                     .unwrap()
                     .parse()
                     .unwrap();
-                assert!((average - expected_average).abs() < 0.15, "{summary}");
-                assert!((peak - expected_peak).abs() < 0.05, "{summary}");
+                assert_eq!(average, expected_average, "{summary}");
+                assert_eq!(peak, expected_peak, "{summary}");
             }
             assert_eq!(
                 monitor

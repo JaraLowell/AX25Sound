@@ -344,7 +344,7 @@ impl ModemApp {
                 level_color,
             ).size().x;
             ui.add_sized(
-                [level_width, 0.0],
+                [level_width, ui.spacing().interact_size.y],
                 egui::Label::new(RichText::new(format!("Input {level_text}")).color(level_color))
                     .halign(egui::Align::Min)
                     .wrap_mode(egui::TextWrapMode::Extend),
@@ -387,12 +387,6 @@ impl ModemApp {
                 self.monitor.lock().expect("monitor poisoned").dcd_threshold =
                     self.settings.dcd_threshold;
             }
-            ui.label(if state.running && state.dcd_valid {
-                format!("DCD quality {:.0}%", state.dcd_quality)
-            } else {
-                "DCD quality --".to_owned()
-            }).on_hover_text("Recent peak packet-tone coherence and symbol-timing score, not decode probability. A damaged packet can assert DCD without decoding. The BUSY light includes a 200 ms hold.");
-            ui.label("Newest at top");
         });
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 12.0), egui::Sense::hover());
@@ -734,6 +728,24 @@ mod tests {
             };
             let status = find_text(text);
             assert_eq!(status.galley.job.sections[0].format.color, color);
+            let baseline = |label: &str| {
+                let shape = find_text(label);
+                shape.pos.y + shape.galley.rows[0].glyphs[0].pos.y
+            };
+            let header_y = baseline("INPUT WATERFALL");
+            for label in [
+                "Avg -100 / Peak -100.0 dBFS",
+                text,
+                "Floor",
+                "RX band-pass",
+                "DCD threshold",
+            ] {
+                assert_eq!(
+                    baseline(label),
+                    header_y,
+                    "{label} is not aligned with the waterfall header"
+                );
+            }
             let floor = find_text("Floor").pos;
             if let Some(position) = floor_position {
                 assert_eq!(floor, position, "{text} moved the following controls");

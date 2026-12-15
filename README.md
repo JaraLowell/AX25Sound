@@ -99,8 +99,8 @@ audio: normalized AFSK tone coherence plus symbol-rate transition timing, not
 audio volume or successful CRC decoding. A damaged/undecodable packet can still
 defer TX. At 300 baud DCD follows the receive tone-frequency offset.
 
-**DCD quality** shows the recent peak tone/timing score. **DCD threshold** is a
-5-95% score threshold, default **30%**: lower is more sensitive, higher is stricter.
+**DCD threshold** is a 5-95% tone/timing score threshold, default **30%**:
+lower is more sensitive, higher is stricter.
 This is not SNR, decoding probability, or the same scale as UZ7HO. Adjust while
 listening to both hiss and real packets; overly high settings can miss traffic,
 overly low settings can falsely hold BUSY. Stationary tones and other modulation
@@ -190,11 +190,15 @@ gets taller.
 The default window content area is 993 x 634 logical pixels and remains resizable.
 
 Each received frame also gets an ASCII monitor line below its byte-count/KISS
-summary. The summary includes `audio avg ... / peak ... dBFS (100 ms)`:
+summary. The summary includes `audio level avg ... / peak ... (0-30, 100 ms)`:
 raw selected-channel RMS average and absolute peak over the last 100 ms of
 received samples ending at frame detection (or all available samples if shorter).
-These are not whole-packet averages or Dire Wolf's audio-level scale. The RX
-band-pass does not affect them, and samples arriving after decoding are excluded.
+Each value is rounded to a whole number on a logarithmic scale: 0 is -45 dBFS
+or lower, and 30 is 0 dBFS (digital maximum) or higher. A level near 30 can
+indicate clipping, not better reception; these levels do not measure signal
+quality or decoding corrections. They are not whole-packet averages or Dire
+Wolf's audio-level scale. The RX band-pass does not affect them, and samples
+arriving after decoding are excluded.
 Very short frames or hiss returning before frame detection can include some idle audio.
 AX.25 addresses appear as `SOURCE>DESTINATION,DIGIPEATER`, with SSIDs
 and `*` on digipeaters marked as already repeated. Printable ASCII is shown
