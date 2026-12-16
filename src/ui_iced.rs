@@ -7,6 +7,10 @@ use anyhow::Context;
 use ax25sound::config::{PttLine, RxFilter, Settings, Speed, TxFormat};
 use iced::{
     Color, ContentFit, Element, Length, Subscription, Task, Theme,
+    advanced::{
+        Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
+        widget::{Operation, Tree},
+    },
     widget::{
         button, canvas, checkbox, column, container, image, pick_list, row, scrollable, slider,
         text, text_input, tooltip,
@@ -22,6 +26,7 @@ use std::{
 
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
 const TEXT_SIZE: f32 = 14.0;
+const AUDIO_MENU_WIDTH: f32 = 600.0;
 const POSITIVE_COLOR: Color = Color::from_rgb8(144, 238, 144);
 
 fn window_icon() -> anyhow::Result<window::Icon> {
@@ -449,7 +454,8 @@ impl App {
                 "System default",
                 !running,
                 Message::Input,
-                188
+                188,
+                Some(AUDIO_MENU_WIDTH)
             ),
             text("Output"),
             device_picker(
@@ -458,7 +464,8 @@ impl App {
                 "System default",
                 !running && !self.settings.receive_only,
                 Message::Output,
-                188
+                188,
+                Some(AUDIO_MENU_WIDTH)
             ),
             choice_picker(
                 speeds,
@@ -500,7 +507,8 @@ impl App {
                 "None / radio VOX",
                 !running && !self.settings.receive_only,
                 Message::Serial,
-                150
+                150,
+                None
             ),
             choice_picker(
                 lines,
@@ -719,7 +727,12 @@ impl App {
             .push(plot)
             .push(axis)
             .push(summary)
-            .push(scrollable(log).anchor_bottom().height(Length::Fill))
+            .push(
+                scrollable(log)
+                    .anchor_bottom()
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
             .push(text(if self.dirty_since.is_some() {
                 "AX.25 + IL2P/CRC  |  Settings pending save"
             } else {
@@ -826,6 +839,7 @@ fn device_picker<'a>(
     enabled: bool,
     action: fn(Choice<Option<String>>) -> Message,
     width: u32,
+    menu_width: Option<f32>,
 ) -> Element<'a, Message> {
     let mut options = vec![Choice::new(None, default)];
     options.extend(
@@ -845,7 +859,144 @@ fn device_picker<'a>(
         label.to_owned()
     };
     let selection = Choice::new(selected.clone(), short);
-    choice_picker(options, selection, enabled, action, width)
+    let picker = choice_picker(options, selection, enabled, action, width);
+    if enabled && let Some(menu_width) = menu_width {
+        return Element::new(WideMenu {
+            content: picker,
+            menu_width,
+        });
+    }
+    picker
+}
+
+struct WideMenu<'a, Renderer: renderer::Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+    menu_width: f32,
+}
+
+impl<Renderer: renderer::Renderer> Widget<Message, Theme, Renderer> for WideMenu<'_, Renderer> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let node = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
+        let size = node.size();
+        layout::Node::with_children(
+            size,
+            vec![layout::Node::new(iced::Size::new(
+                size.width.max(self.menu_width),
+                size.height,
+            ))],
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        // PickList uses its layout width for the menu; keep the closed field narrow.
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout.children().next().expect("menu layout"),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
 }
 
 struct Markers {
@@ -925,10 +1076,99 @@ mod tests {
     fn application_icon_loads_for_the_window() {
         let (rgba, size) = super::window_icon().unwrap().into_raw();
         assert!(size.width > 0 && size.height > 0);
-        assert!(rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
     }
 
     use super::*;
+
+    #[test]
+    fn audio_menu_is_wider_than_field_and_selects_in_extended_area() {
+        for field_x in [0.0, 300.0, 500.0] {
+            check_audio_menu(field_x);
+        }
+    }
+
+    fn check_audio_menu(field_x: f32) {
+        let device = "A long audio device name".to_owned();
+        let options = vec![
+            Choice::new(None, "System default"),
+            Choice::new(Some(device.clone()), &device),
+        ];
+        let picker: Element<'_, Message, Theme, ()> = pick_list(
+            options,
+            Some(Choice::new(None, "System default")),
+            Message::Input,
+        )
+        .padding([2, 5])
+        .width(188)
+        .into();
+        let mut picker = WideMenu {
+            content: picker,
+            menu_width: AUDIO_MENU_WIDTH,
+        };
+        let mut tree = Tree {
+            tag: picker.tag(),
+            state: picker.state(),
+            children: picker.children(),
+        };
+        let viewport = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(900.0, 620.0));
+        let limits = layout::Limits::new(iced::Size::ZERO, viewport.size());
+        let node = picker.layout(&mut tree, &(), &limits);
+        assert_eq!(node.size().width, 188.0);
+        let layout = Layout::with_offset(iced::Vector::new(field_x, 0.0), &node);
+
+        let mut messages = Vec::new();
+        let mut clipboard = iced::advanced::clipboard::Null;
+        let press = iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        picker.update(
+            &mut tree,
+            &press,
+            layout,
+            mouse::Cursor::Available(iced::Point::new(field_x + 10.0, 10.0)),
+            &(),
+            &mut clipboard,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        {
+            let mut menu = picker
+                .overlay(&mut tree, layout, &(), &viewport, iced::Vector::ZERO)
+                .expect("opened menu");
+            let menu_node = menu.as_overlay_mut().layout(&(), viewport.size());
+            assert_eq!(
+                menu_node.size().width,
+                AUDIO_MENU_WIDTH.min(viewport.width - field_x)
+            );
+            let position = iced::Point::new(field_x + 200.0, menu_node.bounds().y + 30.0);
+            let cursor = mouse::Cursor::Available(position);
+            let mut shell = Shell::new(&mut messages);
+            menu.as_overlay_mut().update(
+                &iced::Event::Mouse(mouse::Event::CursorMoved { position }),
+                Layout::new(&menu_node),
+                cursor,
+                &(),
+                &mut clipboard,
+                &mut shell,
+            );
+            menu.as_overlay_mut().update(
+                &press,
+                Layout::new(&menu_node),
+                cursor,
+                &(),
+                &mut clipboard,
+                &mut shell,
+            );
+        }
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Input(choice)] if choice.value.as_deref() == Some(device.as_str())
+        ));
+        assert!(
+            picker
+                .overlay(&mut tree, layout, &(), &viewport, iced::Vector::ZERO,)
+                .is_none()
+        );
+    }
 
     #[test]
     fn status_summary_shows_only_selected_format_statistics() {

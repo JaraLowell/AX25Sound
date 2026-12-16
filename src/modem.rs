@@ -888,7 +888,7 @@ mod tests {
                                 .iter()
                                 .filter_map(|&s| demod.push(s))
                                 .collect::<Vec<_>>(),
-                            [frame.clone()],
+                            std::slice::from_ref(&frame),
                             "{speed:?} {format:?} {rate}"
                         );
                         demod.reset(speed, rate);
@@ -922,7 +922,7 @@ mod tests {
                     .into_iter()
                     .filter_map(|s| demod.push(s))
                     .collect::<Vec<_>>(),
-                [frame.clone()]
+                std::slice::from_ref(&frame)
             );
         }
     }
