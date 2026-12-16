@@ -25,6 +25,7 @@ const SPECTRUM_FLOOR_DB: f32 = -100.0;
 pub const SPECTRUM_UPDATE_MS: u64 = 67;
 const DCD_HOLD: Duration = Duration::from_millis(200);
 const DCD_INPUT_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_LOG_ENTRIES: usize = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputLevel {
@@ -158,7 +159,22 @@ pub struct Monitor {
 #[derive(Clone)]
 pub struct LogEntry {
     pub text: String,
-    pub received_frame: bool,
+    pub direction: Option<FrameDirection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameDirection {
+    Rx,
+    Tx,
+}
+
+impl FrameDirection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rx => "RX",
+            Self::Tx => "TX",
+        }
+    }
 }
 
 impl Default for Monitor {
@@ -194,14 +210,14 @@ impl Default for Monitor {
 
 impl Monitor {
     pub fn message(&mut self, message: impl Into<String>) {
-        self.push_message(message, false);
+        self.push_message(message, None);
     }
 
-    fn received_frame(&mut self, frame: &[u8]) {
-        self.push_message(frame_ascii(frame), true);
+    fn frame(&mut self, frame: &[u8], direction: FrameDirection) {
+        self.push_message(frame_ascii(frame, direction), Some(direction));
     }
 
-    fn push_message(&mut self, message: impl Into<String>, received_frame: bool) {
+    fn push_message(&mut self, message: impl Into<String>, direction: Option<FrameDirection>) {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_secs() % 86_400);
@@ -213,9 +229,9 @@ impl Monitor {
                 seconds % 60,
                 message.into(),
             ),
-            received_frame,
+            direction,
         });
-        while self.log.len() > 200 {
+        while self.log.len() > MAX_LOG_ENTRIES {
             self.log.pop_front();
         }
     }
@@ -236,7 +252,8 @@ fn monitor_address(address: &[u8; 7]) -> String {
     }
 }
 
-fn frame_ascii(frame: &[u8]) -> String {
+fn frame_ascii(frame: &[u8], direction: FrameDirection) -> String {
+    let direction = direction.label();
     let (mut text, body) = if let Some(addresses) = ax25_addresses(frame) {
         let mut route = format!(
             "{}>{}",
@@ -250,10 +267,13 @@ fn frame_ascii(frame: &[u8]) -> String {
                 route.push('*');
             }
         }
-        (format!("RX {route}: "), &frame[addresses.len() * 7..])
+        (
+            format!("{direction} {route}: "),
+            &frame[addresses.len() * 7..],
+        )
     } else {
         (
-            "RX raw ASCII (unrecognized AX.25 header): ".to_owned(),
+            format!("{direction} raw ASCII (unrecognized AX.25 header): "),
             frame,
         )
     };
@@ -467,7 +487,7 @@ impl Drop for Engine {
 struct Transmission {
     samples: Vec<f32>,
     cursor: usize,
-    length: usize,
+    frame: Vec<u8>,
     drained_at: Option<Instant>,
 }
 
@@ -582,7 +602,7 @@ impl Worker {
                     packet_audio_level(average),
                     packet_audio_level(peak)
                 ));
-                state.received_frame(&frame);
+                state.frame(&frame, FrameDirection::Rx);
             }
         }
         if quality >= f32::from(threshold) {
@@ -717,12 +737,12 @@ impl Worker {
                 if Instant::now() >= deadline {
                     self.playback.playing.store(false, Ordering::Release);
                     self.ptt.set(false).context("Cannot release PTT")?;
-                    let length = tx.length;
-                    self.tx = None;
+                    let frame = self.tx.take().expect("transmission in progress").frame;
                     self.reset_receivers()?;
                     let mut state = self.monitor.lock().expect("monitor poisoned");
                     state.tx_frames += 1;
-                    state.message(format!("TX {length} bytes from KISS port 0"));
+                    state.message(format!("TX {} bytes from KISS port 0", frame.len()));
+                    state.frame(&frame, FrameDirection::Tx);
                 }
             }
             return Ok(());
@@ -755,7 +775,7 @@ impl Worker {
         self.tx = Some(Transmission {
             samples,
             cursor: 0,
-            length: frame.len(),
+            frame,
             drained_at: None,
         });
         Ok(())
@@ -951,6 +971,50 @@ fn estimate_afsk_offset(power: &[f32], sample_rate: u32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_formats_tx_and_rx_frames_safely() {
+        let address = |call: &str, ssid: u8, last: bool| {
+            let mut result = [b' ' << 1; 7];
+            for (slot, byte) in result.iter_mut().zip(call.bytes()) {
+                *slot = byte << 1;
+            }
+            result[6] = 0x60 | (ssid << 1) | u8::from(last);
+            result
+        };
+        let mut frame = Vec::new();
+        frame.extend(address("APRS", 0, false));
+        frame.extend(address("N0CALL", 2, true));
+        frame.extend(b"\x03\xf0hello\r\n\\");
+
+        assert_eq!(
+            frame_ascii(&frame, FrameDirection::Rx),
+            r"RX N0CALL-2>APRS: \x03\xF0hello\r\n\\"
+        );
+        assert_eq!(
+            frame_ascii(&frame, FrameDirection::Tx),
+            r"TX N0CALL-2>APRS: \x03\xF0hello\r\n\\"
+        );
+        assert_eq!(
+            frame_ascii(b"\0\n", FrameDirection::Tx),
+            r"TX raw ASCII (unrecognized AX.25 header): \x00\n"
+        );
+    }
+
+    #[test]
+    fn monitor_limits_log_entries_and_preserves_frame_direction() {
+        let mut monitor = Monitor::default();
+        for i in 0..1000 {
+            monitor.message(format!("entry {i}"));
+        }
+        monitor.frame(b"payload", FrameDirection::Tx);
+
+        assert_eq!(monitor.log.len(), 1000);
+        assert!(monitor.log.front().unwrap().text.ends_with("entry 1"));
+        let last = monitor.log.back().unwrap();
+        assert_eq!(last.direction, Some(FrameDirection::Tx));
+        assert!(last.text.contains("TX raw ASCII"));
+    }
 
     fn waterfall_for_tone(sample_rate: u32, hz: f32) -> Vec<f32> {
         let mut spectrum = Spectrum::new(sample_rate);

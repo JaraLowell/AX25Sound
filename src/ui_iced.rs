@@ -1,6 +1,8 @@
 use crate::{
     audio,
-    engine::{Engine, InputLevel, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SharedMonitor},
+    engine::{
+        Engine, FrameDirection, InputLevel, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SharedMonitor,
+    },
     waterfall::{PLOT_BACKGROUND, ROWS, Waterfall},
 };
 use anyhow::Context;
@@ -28,6 +30,7 @@ const IDLE_INTERVAL: Duration = Duration::from_millis(250);
 const TEXT_SIZE: f32 = 14.0;
 const AUDIO_MENU_WIDTH: f32 = 600.0;
 const POSITIVE_COLOR: Color = Color::from_rgb8(144, 238, 144);
+const SALMON_COLOR: Color = Color::from_rgb8(250, 160, 150);
 
 fn window_icon() -> anyhow::Result<window::Icon> {
     let pixels = ::image::load_from_memory_with_format(
@@ -398,7 +401,9 @@ impl App {
         let controls = row![
             text("AX25Sound").color(Color::from_rgb8(90, 210, 230)),
             text("PACKET MODEM"),
-            compact_button(if running { "Stop modem" } else { "Start modem" }).on_press_maybe(
+            compact_button(if running { "Stop modem" } else { "Start modem" })
+            .style(if running { button::primary } else { start_button_style })
+            .on_press_maybe(
                 (running || (!self.load_failed && self.numbers_valid()))
                     .then_some(Message::ToggleModem)
             ),
@@ -672,9 +677,12 @@ impl App {
             .log
             .iter()
             .fold(column![].spacing(0), |column, line| {
-                column.push(
-                    text(&line.text).color_maybe(line.received_frame.then_some(POSITIVE_COLOR)),
-                )
+                let color = match line.direction {
+                    Some(FrameDirection::Rx) => Some(POSITIVE_COLOR),
+                    Some(FrameDirection::Tx) => Some(SALMON_COLOR),
+                    None => None,
+                };
+                column.push(text(&line.text).color_maybe(color))
             });
         content = content
             .push(header.wrap())
@@ -736,6 +744,20 @@ fn status_summary(state: &Monitor, format: TxFormat) -> String {
 
 fn compact_button<'a>(label: &'static str) -> button::Button<'a, Message> {
     button(label).padding([2, 6]).style(button::secondary)
+}
+
+fn start_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    if status == button::Status::Disabled {
+        return button::secondary(theme, status);
+    }
+    let background = match status {
+        button::Status::Hovered => Color::from_rgb8(255, 185, 175),
+        _ => SALMON_COLOR,
+    };
+    button::Style {
+        text_color: Color::BLACK,
+        ..button::secondary(theme, status).with_background(background)
+    }
 }
 
 fn hint<'a>(

@@ -218,11 +218,13 @@ settings.
 These display limits do not slow audio processing, decoding, DCD or receive
 frequency tracking.
 The packet log below uses the remaining window space, growing as the window
-gets taller.
+gets taller. It retains the latest 1,000 entries in memory, discarding the
+oldest entries as new ones arrive.
 The default window content area is 993 x 634 logical pixels and remains resizable.
 
-Each received frame also gets an ASCII monitor line below its byte-count/KISS
-summary. The summary includes `audio level avg ... / peak ... (0-30, 100 ms)`:
+Each received or successfully transmitted frame also gets an ASCII monitor
+line below its byte-count/KISS summary, green for RX and salmon for TX.
+The receive summary includes `audio level avg ... / peak ... (0-30, 100 ms)`:
 raw selected-channel RMS average and absolute peak over the last 100 ms of
 received samples ending at frame detection (or all available samples if shorter).
 Each value is rounded to a whole number on a logarithmic scale: 0 is -45 dBFS
@@ -239,7 +241,7 @@ other bytes as `\xNN`. Binary data cannot introduce fake log lines.
 The displayed body includes control/PID bytes: the modem does not guess the
 negotiated modulo-8/128 control length of a connected session. Unrecognized or
 truncated AX.25 headers are explicitly labeled and shown as escaped raw bytes.
-This display works for AX.25 and IL2P+CRC reception and never changes KISS data.
+This display works for AX.25 and IL2P+CRC frames and never changes KISS data.
 
 On Windows, input capture requests a 50 ms buffer, bounded by the device's
 supported sizes, to give the capture thread more scheduling headroom than a
