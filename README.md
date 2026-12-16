@@ -16,7 +16,7 @@ waterfall display. This is an original implementation.
   independent clock recovery and duplicate suppression.
 - Bidirectional **KISS TCP at `127.0.0.1:8001`, KISS port 0**.
 - Native UI with input/output device selection, audio-channel selection, serial
-  RTS/DTR PTT, polarity, TX level, and a live 0-4 kHz waterfall with tone markers.
+  RTS/DTR PTT, polarity, TX level, and a live 0-5.5 kHz waterfall with tone markers.
 - Half-duplex p-persistent CSMA with tone/timing DCD, configurable threshold, TX delay/tail,
   persistence and slot time. TX delay and tail use HDLC flags for AX.25 or
   alternating-tone preamble/tail for IL2P.
@@ -198,14 +198,17 @@ the waterfall show the active AFSK
 frequencies; at 300 baud they follow the estimated receive offset, up to
 +/-100 Hz (receive only; TX remains at 1600/1800 Hz). The display floor adjusts
 visualization only.
-The waterfall has a fixed height of 140 logical pixels and stretches to the
-full 0-4 kHz frequency axis, aligned with the tone-marker bar above it.
+The waterfall fills the available window width and is 140 logical pixels
+high. The axis and tone markers scale with the plot. Labels stop at 5 kHz,
+and the plot extends to 5.5 kHz. Frequencies above half the audio input
+sample rate are left blank.
 It keeps 140 history rows, with one update per logical pixel vertically rather
 than squeezing a taller history into the strip. At a steady refresh rate this
 represents approximately 10.5, 21 or 35 seconds respectively; mixing speeds
 or missed updates changes the time represented.
-The Iced interface uploads the current waterfall image when a new spectrum row
-is available, at most once per selected interval. Automatic status refresh uses
+The Iced interface redraws the scrolling history when a new spectrum row is
+available, replacing only the 10-row image strip that contains the changed row.
+The selected refresh timer drives the updates. Automatic status refresh uses
 the chosen interval while running, or 250 ms while stopped or Off; interactions
 can also trigger redraws. GPU use varies by renderer, hardware, and display
 settings.

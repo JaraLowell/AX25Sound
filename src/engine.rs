@@ -19,8 +19,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub const SPECTRUM_BINS: usize = 512;
-pub const SPECTRUM_HZ: f32 = 4000.0;
+pub const SPECTRUM_BINS: usize = 720;
+pub const SPECTRUM_HZ: f32 = 5500.0;
+const SPECTRUM_FLOOR_DB: f32 = -100.0;
 pub const SPECTRUM_UPDATE_MS: u64 = 67;
 const DCD_HOLD: Duration = Duration::from_millis(200);
 const DCD_INPUT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -183,7 +184,7 @@ impl Default for Monitor {
             dcd_valid: false,
             rx_bandpass: RxFilter::Off,
             tone_offset_hz: 0.0,
-            spectrum: vec![-100.0; SPECTRUM_BINS],
+            spectrum: vec![SPECTRUM_FLOOR_DB; SPECTRUM_BINS],
             spectrum_filter: RxFilter::Off,
             spectrum_sequence: 0,
             log: VecDeque::new(),
@@ -833,9 +834,13 @@ impl Spectrum {
             self.tone_offset_hz = 0.0;
             self.has_tone_offset = false;
         }
+        let nyquist = self.sample_rate as f32 / 2.0;
         let waterfall = (0..SPECTRUM_BINS)
             .map(|i| {
                 let frequency = i as f32 * SPECTRUM_HZ / SPECTRUM_BINS as f32;
+                if frequency > nyquist {
+                    return SPECTRUM_FLOOR_DB;
+                }
                 let index = (frequency * n as f32 / self.sample_rate as f32) as usize;
                 let amplitude = bins[index].norm() * 4.0 / n as f32;
                 20.0 * amplitude.max(1e-5).log10()
@@ -941,4 +946,44 @@ fn estimate_afsk_offset(power: &[f32], sample_rate: u32) -> Option<f32> {
         return None;
     }
     Some(offset.clamp(-SEARCH_RANGE_HZ, SEARCH_RANGE_HZ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn waterfall_for_tone(sample_rate: u32, hz: f32) -> Vec<f32> {
+        let mut spectrum = Spectrum::new(sample_rate);
+        for i in 0..spectrum.samples.len() {
+            spectrum.push((std::f32::consts::TAU * hz * i as f32 / sample_rate as f32).sin());
+        }
+        spectrum.calculate(Speed::Vhf1200).0
+    }
+
+    #[test]
+    fn waterfall_displays_tones_above_four_khz() {
+        let spectrum = waterfall_for_tone(48_000, 5_000.0);
+        let (index, db) = spectrum
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        let hz = index as f32 * 5500.0 / spectrum.len() as f32;
+        assert!(
+            (hz - 5000.0).abs() < 25.0 && *db > -3.0,
+            "peak at {hz} Hz, {db} dB"
+        );
+    }
+
+    #[test]
+    fn waterfall_does_not_mirror_tones_above_nyquist() {
+        let spectrum = waterfall_for_tone(8_000, 3_000.0);
+        let column = |hz: f32| hz / 5500.0 * spectrum.len() as f32;
+        assert!(spectrum[column(3000.0).ceil() as usize] > -3.0);
+        assert!(
+            spectrum[column(4000.0).floor() as usize + 1..]
+                .iter()
+                .all(|db| *db == SPECTRUM_FLOOR_DB)
+        );
+    }
 }

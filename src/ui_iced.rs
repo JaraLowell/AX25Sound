@@ -1,19 +1,19 @@
 use crate::{
     audio,
     engine::{Engine, InputLevel, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SharedMonitor},
-    waterfall::{ROWS, Waterfall},
+    waterfall::{PLOT_BACKGROUND, ROWS, Waterfall},
 };
 use anyhow::Context;
 use ax25sound::config::{PttLine, RxFilter, Settings, Speed, TxFormat};
 use iced::{
-    Color, ContentFit, Element, Length, Subscription, Task, Theme,
+    Color, ContentFit, Element, Length, Rectangle, Subscription, Task, Theme,
     advanced::{
         Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
         widget::{Operation, Tree},
     },
     widget::{
-        button, canvas, checkbox, column, container, image, pick_list, row, scrollable, slider,
-        text, text_input, tooltip,
+        Space, button, canvas, checkbox, column, container, image, pick_list, row, scrollable,
+        slider, text, text_input, tooltip,
     },
     window,
 };
@@ -135,7 +135,6 @@ struct App {
     state: Monitor,
     engine: Option<Engine>,
     waterfall: Waterfall,
-    waterfall_image: Option<image::Handle>,
     waterfall_floor: f32,
     error: Option<String>,
     expanded: bool,
@@ -160,7 +159,6 @@ impl App {
             state: Monitor::default(),
             engine: None,
             waterfall: Waterfall::new(),
-            waterfall_image: None,
             waterfall_floor: -65.0,
             error,
             expanded: false,
@@ -295,18 +293,8 @@ impl App {
                 if !state.running && self.engine.is_some() {
                     self.stop();
                 }
-                if self.waterfall.update(
-                    &self.settings,
-                    &state,
-                    self.waterfall_floor,
-                    Instant::now(),
-                ) {
-                    self.waterfall_image = Some(image::Handle::from_rgba(
-                        SPECTRUM_BINS as u32,
-                        ROWS as u32,
-                        self.waterfall.rgba(),
-                    ));
-                }
+                self.waterfall
+                    .update(&self.settings, &state, self.waterfall_floor);
                 self.state = state;
                 if self
                     .dirty_since
@@ -386,7 +374,6 @@ impl App {
                 let mut state = self.monitor.lock().expect("monitor poisoned");
                 state.rx_bandpass = choice.value;
                 self.waterfall.clear(state.spectrum_sequence);
-                self.waterfall_image = None;
             }
             Message::Refresh(Some(ms)) => {
                 self.settings.waterfall_refresh_ms = ms;
@@ -396,7 +383,6 @@ impl App {
                 self.settings.waterfall_enabled = false;
                 self.settings.waterfall_refresh_ms = 250;
                 self.waterfall.clear(self.state.spectrum_sequence);
-                self.waterfall_image = None;
             }
             _ => {}
         }
@@ -667,36 +653,6 @@ impl App {
         .spacing(5)
         .align_y(iced::Alignment::Center);
 
-        let plot: Element<'_, Message> = match &self.waterfall_image {
-            Some(handle) if self.settings.waterfall_enabled => image(handle.clone())
-                .width(Length::Fill)
-                .height(ROWS as f32)
-                .content_fit(ContentFit::Fill)
-                .into(),
-            _ => container(text(if !self.settings.waterfall_enabled {
-                "Waterfall display off"
-            } else if running {
-                "Waiting for receive audio"
-            } else {
-                "Start the modem to view live audio"
-            }))
-            .center_x(Length::Fill)
-            .center_y(ROWS as f32)
-            .style(|_| container::Style::default().background(Color::from_rgb8(8, 14, 23)))
-            .into(),
-        };
-        let offset = if self.settings.speed == Speed::Hf300 {
-            self.state.tone_offset_hz
-        } else {
-            0.0
-        };
-        let marker = canvas(Markers {
-            tones: self.settings.speed.tones(),
-            offset,
-        })
-        .width(Length::Fill)
-        .height(12);
-        let axis = canvas(Axis).width(Length::Fill).height(18);
         let summary = row![
             text(if self.state.transmitting {
                 "TX ACTIVE"
@@ -723,9 +679,11 @@ impl App {
         content = content
             .push(header.wrap())
             .push(filter.wrap())
-            .push(marker)
-            .push(plot)
-            .push(axis)
+            .push(waterfall_panel(
+                &self.waterfall,
+                &self.settings,
+                &self.state,
+            ))
             .push(summary)
             .push(
                 scrollable(log)
@@ -999,12 +957,77 @@ impl<Renderer: renderer::Renderer> Widget<Message, Theme, Renderer> for WideMenu
     }
 }
 
+fn waterfall_panel<'a>(
+    waterfall: &'a Waterfall,
+    settings: &Settings,
+    state: &Monitor,
+) -> Element<'a, Message> {
+    let plot: Element<'_, Message> = if waterfall.has_history() {
+        column(waterfall.visible_strips().map(|(strip, rows)| {
+            let height = rows.len() as f32;
+            match strip {
+                Some(handle) => image(handle.clone())
+                    .width(Length::Fill)
+                    .height(height)
+                    .content_fit(ContentFit::Fill)
+                    .crop(Rectangle {
+                        x: 0,
+                        y: rows.start as u32,
+                        width: SPECTRUM_BINS as u32,
+                        height: rows.len() as u32,
+                    })
+                    .into(),
+                None => Space::new().height(height).into(),
+            }
+        }))
+        .into()
+    } else {
+        container(
+            text(if !settings.waterfall_enabled {
+                "Waterfall display off"
+            } else if state.running {
+                "Waiting for receive audio"
+            } else {
+                "Start the modem to view live audio"
+            })
+            .color(Color::from_rgb8(150, 150, 150)),
+        )
+        .center_x(Length::Fill)
+        .center_y(ROWS as f32)
+        .into()
+    };
+    let marker = canvas(Markers {
+        tones: settings.speed.tones(),
+        offset: if settings.speed == Speed::Hf300 {
+            state.tone_offset_hz
+        } else {
+            0.0
+        },
+    })
+    .width(Length::Fill)
+    .height(12);
+    let axis = canvas(Axis).width(Length::Fill).height(18);
+    container(column![marker, plot, axis])
+        .width(Length::Fill)
+        .padding(1)
+        .style(|_| {
+            container::Style::default()
+                .background(PLOT_BACKGROUND)
+                .border(iced::border::width(1).color(Color::from_rgb8(42, 54, 69)))
+        })
+        .into()
+}
+
 struct Markers {
     tones: (f64, f64),
     offset: f32,
 }
 
 struct Axis;
+
+fn frequency_x(hz: f32, width: f32) -> f32 {
+    hz / SPECTRUM_HZ * width
+}
 
 impl canvas::Program<Message> for Axis {
     type State = ();
@@ -1018,17 +1041,21 @@ impl canvas::Program<Message> for Axis {
         _: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for (index, label) in ["0 Hz", "1 kHz", "2 kHz", "3 kHz", "4 kHz"]
-            .iter()
-            .enumerate()
-        {
+        for (hz, label) in [
+            (0.0, "0 Hz"),
+            (1000.0, "1 kHz"),
+            (2000.0, "2 kHz"),
+            (3000.0, "3 kHz"),
+            (4000.0, "4 kHz"),
+            (5000.0, "5 kHz"),
+        ] {
             frame.fill_text(canvas::Text {
-                content: (*label).to_owned(),
-                position: iced::Point::new(bounds.width * index as f32 / 4.0, bounds.height / 2.0),
-                align_x: match index {
-                    0 => iced::widget::text::Alignment::Left,
-                    4 => iced::widget::text::Alignment::Right,
-                    _ => iced::widget::text::Alignment::Center,
+                content: label.to_owned(),
+                position: iced::Point::new(frequency_x(hz, bounds.width), bounds.height / 2.0),
+                align_x: if hz == 0.0 {
+                    iced::widget::text::Alignment::Left
+                } else {
+                    iced::widget::text::Alignment::Center
                 },
                 align_y: iced::alignment::Vertical::Center,
                 size: TEXT_SIZE.into(),
@@ -1058,7 +1085,7 @@ impl canvas::Program<Message> for Markers {
             Color::from_rgb8(8, 14, 23),
         );
         for hz in [self.tones.0, self.tones.1] {
-            let x = (hz as f32 + self.offset) / SPECTRUM_HZ * bounds.width;
+            let x = frequency_x(hz as f32 + self.offset, bounds.width);
             frame.fill_rectangle(
                 iced::Point::new(x, 0.0),
                 iced::Size::new(1.0, bounds.height),
@@ -1067,5 +1094,98 @@ impl canvas::Program<Message> for Markers {
         }
 
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::renderer::{Headless, Renderer as _};
+
+    #[test]
+    fn waterfall_fills_available_width_and_scrolls_one_row_per_update() {
+        let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            iced::Font::default(),
+            TEXT_SIZE.into(),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let settings = Settings::default();
+        let mut monitor = Monitor::default();
+        let mut waterfall = Waterfall::new();
+        for sequence in 1..=15 {
+            monitor.spectrum_sequence = sequence;
+            monitor.spectrum.fill(if sequence.is_multiple_of(2) {
+                -30.0
+            } else {
+                0.0
+            });
+            waterfall.update(&settings, &monitor, -65.0);
+        }
+
+        for width in [884, 977, 1200] {
+            let plot_width = width as usize - 2;
+            let viewport = Rectangle::with_size(iced::Size::new(width as f32, 180.0));
+            let mut panel = waterfall_panel(&waterfall, &settings, &monitor);
+            let mut tree = Tree::new(panel.as_widget());
+            let node = panel.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+            );
+            let layout = Layout::new(&node);
+            let tracks = layout.child(0);
+            let plot = tracks.child(1).bounds();
+            assert_eq!(plot.width, plot_width as f32);
+            assert_eq!(plot.height, 140.0);
+            assert_eq!(plot.center_x(), viewport.center_x());
+            for index in [0, 2] {
+                let track = tracks.child(index).bounds();
+                assert_eq!((track.x, track.width), (plot.x, plot.width));
+            }
+
+            renderer.reset(viewport);
+            panel.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &Theme::Dark,
+                &renderer::Style::default(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let pixels = renderer.screenshot(iced::Size::new(width, 180), 1.0, Color::BLACK);
+            let pixel = |x: usize, y: usize| {
+                let i = (y * width as usize + x) * 4;
+                &pixels[i..i + 4]
+            };
+            let x = plot.x.floor() as usize;
+            let y = plot.y as usize;
+            let newest = pixel(x + 1, y);
+            let previous = pixel(x + 1, y + 1);
+            let blank = pixel(x + 1, y + 15);
+            assert!(newest[0] > previous[0] && previous[0] > blank[0]);
+            assert_eq!(pixel(x + plot_width - 2, y), newest);
+            for row in 0..15 {
+                let expected = if row % 2 == 0 { newest } else { previous };
+                assert_eq!(
+                    pixel(x + plot_width / 2, y + row),
+                    expected,
+                    "plot row {row}"
+                );
+            }
+            let axis = tracks.child(2).bounds();
+            let axis_rows = axis.y as usize..(axis.y + axis.height) as usize;
+            let has_label = |columns: std::ops::Range<usize>| {
+                axis_rows.clone().any(|y| {
+                    columns.clone().any(|x| {
+                        let color = pixel(x, y);
+                        color[0] > 100 && color[0] == color[1] && color[1] == color[2]
+                    })
+                })
+            };
+            assert!(has_label(width as usize - 125..width as usize - 55));
+            assert!(!has_label(width as usize - 45..width as usize - 1));
+        }
     }
 }
