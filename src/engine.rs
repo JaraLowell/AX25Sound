@@ -1,7 +1,7 @@
 use crate::audio::{Audio, Health, Playback};
 use anyhow::{Context, Result, bail};
 use ax25sound::{
-    config::{PttLine, Settings, Speed, TxFormat},
+    config::{PttLine, RxFilter, Settings, Speed, TxFormat},
     dcd::DcdDetector,
     kiss::{Command, Server},
     modem::{Demodulator, ax25_addresses, modulate_packet},
@@ -146,11 +146,18 @@ pub struct Monitor {
     pub input_level: Option<InputLevel>,
     pub dcd_threshold: u8,
     pub dcd_valid: bool,
-    pub rx_bandpass: bool,
+    pub rx_bandpass: RxFilter,
     pub tone_offset_hz: f32,
     pub spectrum: Vec<f32>,
+    pub spectrum_filter: RxFilter,
     pub spectrum_sequence: u64,
-    pub log: VecDeque<String>,
+    pub log: VecDeque<LogEntry>,
+}
+
+#[derive(Clone)]
+pub struct LogEntry {
+    pub text: String,
+    pub received_frame: bool,
 }
 
 impl Default for Monitor {
@@ -174,9 +181,10 @@ impl Default for Monitor {
             input_level: None,
             dcd_threshold: Settings::default().dcd_threshold,
             dcd_valid: false,
-            rx_bandpass: false,
+            rx_bandpass: RxFilter::Off,
             tone_offset_hz: 0.0,
             spectrum: vec![-100.0; SPECTRUM_BINS],
+            spectrum_filter: RxFilter::Off,
             spectrum_sequence: 0,
             log: VecDeque::new(),
         }
@@ -185,16 +193,27 @@ impl Default for Monitor {
 
 impl Monitor {
     pub fn message(&mut self, message: impl Into<String>) {
+        self.push_message(message, false);
+    }
+
+    fn received_frame(&mut self, frame: &[u8]) {
+        self.push_message(frame_ascii(frame), true);
+    }
+
+    fn push_message(&mut self, message: impl Into<String>, received_frame: bool) {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_secs() % 86_400);
-        self.log.push_back(format!(
-            "{:02}:{:02}:{:02} UTC  {}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60,
-            message.into(),
-        ));
+        self.log.push_back(LogEntry {
+            text: format!(
+                "{:02}:{:02}:{:02} UTC  {}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60,
+                message.into(),
+            ),
+            received_frame,
+        });
         while self.log.len() > 200 {
             self.log.pop_front();
         }
@@ -316,12 +335,13 @@ impl Engine {
         let ptt = Ptt::open(&settings)?;
         let mut demod = Demodulator::new(settings.speed, audio.input_rate);
         demod.set_bit_repair(settings.repair_ax25);
-        demod.set_rx_bandpass(settings.rx_bandpass);
+        demod.set_rx_filter(settings.rx_bandpass);
         let stop = Arc::new(AtomicBool::new(false));
         let mut worker = Worker {
             demod,
             dcd: DcdDetector::new(settings.speed, audio.input_rate),
             spectrum: Spectrum::new(audio.input_rate),
+            filtered_spectrum: Spectrum::new(audio.input_rate),
             input: audio.input.clone(),
             errors: audio.errors.clone(),
             health: audio.health.clone(),
@@ -349,11 +369,10 @@ impl Engine {
             state.dcd_threshold = worker.settings.dcd_threshold;
             state.dcd_valid = false;
             state.rx_bandpass = worker.settings.rx_bandpass;
-            state.message(if worker.settings.rx_bandpass {
-                "RX band-pass enabled (decoder only)"
-            } else {
-                "RX band-pass disabled"
-            });
+            state.message(format!(
+                "RX filter: {} (decoder and waterfall)",
+                worker.settings.rx_bandpass.label()
+            ));
             state.message(format!(
                 "Tone/timing DCD enabled ({}% threshold, 200 ms hold); half-duplex TX waits for fresh RX audio",
                 worker.settings.dcd_threshold,
@@ -458,6 +477,7 @@ struct Worker {
     demod: Demodulator,
     dcd: DcdDetector,
     spectrum: Spectrum,
+    filtered_spectrum: Spectrum,
     input: Receiver<Vec<f32>>,
     errors: Receiver<String>,
     health: Arc<Health>,
@@ -488,6 +508,7 @@ impl Worker {
         self.demod
             .reset(self.settings.speed, self.spectrum.sample_rate);
         self.rx_audio.clear();
+        self.filtered_spectrum = Spectrum::new(self.spectrum.sample_rate);
         self.demod.set_tone_offset(self.spectrum.tone_offset_hz)?;
         self.reset_dcd()
     }
@@ -518,6 +539,7 @@ impl Worker {
     ) -> Result<()> {
         if !self.input_fresh() {
             self.reset_dcd()?;
+            self.filtered_spectrum = Spectrum::new(self.spectrum.sample_rate);
         }
         let power = block.iter().map(|x| x * x).sum::<f32>() / block.len() as f32;
         let db = 10.0 * power.max(1e-10).log10();
@@ -530,12 +552,16 @@ impl Worker {
         for &sample in block {
             self.spectrum.push(sample);
             if self.tx.is_some() && !self.duplex {
+                self.demod.push_filter_only(sample);
+                self.filtered_spectrum.push(self.demod.last_filtered_sample);
                 continue;
             }
             self.rx_audio.push(sample);
             let score = self.dcd.push(sample);
             quality = quality.max(score);
-            if let Some(frame) = self.demod.push(sample) {
+            let frame = self.demod.push(sample);
+            self.filtered_spectrum.push(self.demod.last_filtered_sample);
+            if let Some(frame) = frame {
                 let (average, peak) = self
                     .rx_audio
                     .levels()
@@ -555,7 +581,7 @@ impl Worker {
                     packet_audio_level(average),
                     packet_audio_level(peak)
                 ));
-                state.message(frame_ascii(&frame));
+                state.received_frame(&frame);
             }
         }
         if quality >= f32::from(threshold) {
@@ -596,15 +622,12 @@ impl Worker {
                 (state.dcd_threshold, state.rx_bandpass)
             };
             if rx_bandpass != self.settings.rx_bandpass {
-                self.demod.set_rx_bandpass(rx_bandpass);
+                self.demod.set_rx_filter(rx_bandpass);
                 self.settings.rx_bandpass = rx_bandpass;
+                self.filtered_spectrum = Spectrum::new(self.spectrum.sample_rate);
                 self.message(format!(
-                    "RX band-pass {}; receive synchronization reset",
-                    if rx_bandpass {
-                        "enabled (decoder only)"
-                    } else {
-                        "disabled"
-                    },
+                    "RX filter: {} (decoder and waterfall); receive synchronization reset",
+                    rx_bandpass.label(),
                 ));
             }
             for _ in 0..16 {
@@ -633,12 +656,18 @@ impl Worker {
                 state.corrected_symbols = self.demod.stats.corrected_symbols;
                 state.rejected_il2p = self.demod.stats.rejected_il2p;
                 if self.spectrum.ready {
-                    let (spectrum, offset_hz) = self.spectrum.calculate(self.settings.speed);
-                    state.spectrum = spectrum;
+                    let (_, offset_hz) = self.spectrum.calculate(self.settings.speed);
+                    if self.filtered_spectrum.ready
+                        && self.input_fresh()
+                        && state.rx_bandpass == self.settings.rx_bandpass
+                    {
+                        state.spectrum = self.filtered_spectrum.calculate(self.settings.speed).0;
+                        state.spectrum_filter = self.settings.rx_bandpass;
+                        state.spectrum_sequence += 1;
+                    }
                     state.tone_offset_hz = offset_hz;
                     self.demod.set_tone_offset(offset_hz)?;
                     self.dcd.set_tone_offset(offset_hz)?;
-                    state.spectrum_sequence += 1;
                 }
                 last_update = Instant::now();
             }
@@ -922,6 +951,16 @@ mod tests {
     use std::{io::Read, net::TcpStream};
 
     #[test]
+    fn received_frame_log_entries_are_distinct_from_status_messages() {
+        let mut monitor = Monitor::default();
+        monitor.message("RX filter: band-pass");
+        monitor.received_frame(b"unrecognized frame");
+        assert!(!monitor.log[0].received_frame);
+        assert!(monitor.log[1].received_frame);
+        assert!(monitor.log[1].text.contains("RX raw ASCII"));
+    }
+
+    #[test]
     fn live_dcd_controls_ignore_louder_hiss_and_detect_quieter_packets() {
         let (mut worker, sender) = test_worker();
         let mut seed = 41_u32;
@@ -947,7 +986,11 @@ mod tests {
             {
                 let mut state = monitor.lock().unwrap();
                 state.dcd_threshold = threshold;
-                state.rx_bandpass = bandpass;
+                state.rx_bandpass = if bandpass {
+                    RxFilter::Bandpass
+                } else {
+                    RxFilter::Off
+                };
             }
             let start = Instant::now();
             let deadline = start + Duration::from_secs(3);
@@ -1062,6 +1105,7 @@ mod tests {
             demod,
             dcd: DcdDetector::new(settings.speed, 48_000),
             spectrum: Spectrum::new(48_000),
+            filtered_spectrum: Spectrum::new(48_000),
             input,
             errors,
             health: Arc::new(Health::default()),
@@ -1088,6 +1132,81 @@ mod tests {
             dropped_input: 0,
         };
         (worker, sender)
+    }
+
+    #[test]
+    fn filtered_spectrum_uses_actual_decoder_input_and_resets() {
+        let samples: Vec<_> = (0..12_000)
+            .map(|i| (std::f32::consts::TAU * 300.0 * i as f32 / 48_000.0).sin() * 0.4)
+            .collect();
+        for transmitting in [false, true] {
+            let (mut worker, _) = test_worker();
+            worker.demod.set_rx_filter(RxFilter::Sharp);
+            if transmitting {
+                worker.tx = Some(Transmission {
+                    samples: Vec::new(),
+                    cursor: 0,
+                    length: 0,
+                    drained_at: None,
+                });
+            }
+            for block in samples.chunks(crate::audio::BLOCK) {
+                worker.receive_block(block, 30, &mut Vec::new()).unwrap();
+            }
+            assert!(worker.spectrum.ready && worker.filtered_spectrum.ready);
+            let raw = worker.spectrum.calculate(Speed::Vhf1200).0;
+            let filtered = worker.filtered_spectrum.calculate(Speed::Vhf1200).0;
+            let bin = (300.0 * SPECTRUM_BINS as f32 / SPECTRUM_HZ) as usize;
+            assert!(raw[bin] - filtered[bin] > 25.0);
+            worker.reset_receivers().unwrap();
+            assert!(!worker.filtered_spectrum.ready);
+        }
+    }
+
+    #[test]
+    fn waterfall_tracks_live_filter_switches() {
+        let (mut worker, sender) = test_worker();
+        let samples: Vec<_> = (0..48_000)
+            .map(|i| (std::f32::consts::TAU * 300.0 * i as f32 / 48_000.0).sin() * 0.4)
+            .collect();
+        let stop = worker.stop.clone();
+        let monitor = worker.monitor.clone();
+        let thread = thread::spawn(move || worker.run());
+        let mut blocks = samples.chunks(crate::audio::BLOCK).cycle();
+        let mut observe = |filter| {
+            let sequence = {
+                let mut state = monitor.lock().unwrap();
+                state.rx_bandpass = filter;
+                state.spectrum_sequence
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if sender
+                    .send_timeout(blocks.next().unwrap().to_vec(), Duration::from_millis(100))
+                    .is_err()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(3));
+                let state = monitor.lock().unwrap();
+                if state.spectrum_sequence > sequence {
+                    let bin = (300.0 * SPECTRUM_BINS as f32 / SPECTRUM_HZ) as usize;
+                    return Some(state.spectrum[bin]);
+                }
+            }
+            None
+        };
+        let raw = observe(RxFilter::Off);
+        let sharp = observe(RxFilter::Sharp);
+        let restored = observe(RxFilter::Off);
+        stop.store(true, Ordering::Release);
+        thread.join().unwrap().unwrap();
+        let (raw, sharp, restored) = (raw.unwrap(), sharp.unwrap(), restored.unwrap());
+        assert!(raw - sharp > 25.0, "raw {raw}, sharp {sharp}");
+        assert!(
+            (raw - restored).abs() < 2.0,
+            "raw {raw}, restored {restored}"
+        );
     }
 
     fn shifted_afsk_packet(frame: &[u8], rate: u32, offset_hz: f64) -> Vec<f32> {
@@ -1124,12 +1243,14 @@ mod tests {
         let frame =
             b"\x9c\x9e\x86\x82\x98\x98\x60\x9c\x60\x86\x82\x98\x98\x61\x00\xf0binary:\xc0\xdb";
         for (format, repaired, rx_bandpass) in [
-            (TxFormat::Ax25, false, false),
-            (TxFormat::Il2pCrc, false, false),
-            (TxFormat::Ax25, true, false),
-            (TxFormat::Ax25, false, true),
-            (TxFormat::Il2pCrc, false, true),
-            (TxFormat::Ax25, true, true),
+            (TxFormat::Ax25, false, RxFilter::Off),
+            (TxFormat::Il2pCrc, false, RxFilter::Off),
+            (TxFormat::Ax25, true, RxFilter::Off),
+            (TxFormat::Ax25, false, RxFilter::Bandpass),
+            (TxFormat::Il2pCrc, false, RxFilter::Bandpass),
+            (TxFormat::Ax25, true, RxFilter::Bandpass),
+            (TxFormat::Ax25, false, RxFilter::Sharp),
+            (TxFormat::Il2pCrc, false, RxFilter::Sharp),
         ] {
             let (mut worker, sender) = test_worker();
             worker.settings.tx_format = format;
@@ -1189,9 +1310,13 @@ mod tests {
                 let summary = state
                     .log
                     .iter()
-                    .find(|message| message.contains(" bytes -> KISS port 0 | audio level avg "))
+                    .find(|message| {
+                        message
+                            .text
+                            .contains(" bytes -> KISS port 0 | audio level avg ")
+                    })
                     .expect("RX summary includes audio levels");
-                let (_, levels) = summary.split_once(" | audio level avg ").unwrap();
+                let (_, levels) = summary.text.split_once(" | audio level avg ").unwrap();
                 let (average, peak) = levels.split_once(" / peak ").unwrap();
                 let average: u8 = average.parse().unwrap();
                 let peak: u8 = peak
@@ -1199,20 +1324,20 @@ mod tests {
                     .unwrap()
                     .parse()
                     .unwrap();
-                assert_eq!(average, expected_average, "{summary}");
-                assert_eq!(peak, expected_peak, "{summary}");
+                assert_eq!(average, expected_average, "{}", summary.text);
+                assert_eq!(peak, expected_peak, "{}", summary.text);
             }
             assert_eq!(
-                monitor
-                    .lock()
-                    .unwrap()
-                    .log
-                    .iter()
-                    .any(|message| message.contains("RX band-pass enabled")),
-                rx_bandpass,
+                monitor.lock().unwrap().log.iter().any(|message| message
+                    .text
+                    .contains(&format!("RX filter: {}", rx_bandpass.label()))),
+                rx_bandpass != RxFilter::Off,
             );
             assert!(monitor.lock().unwrap().log.iter().any(|message| {
-                message.ends_with(r"RX N0CALL>NOCALL: \x00\xF0binary:\xC0\xDB")
+                message.received_frame
+                    && message
+                        .text
+                        .ends_with(r"RX N0CALL>NOCALL: \x00\xF0binary:\xC0\xDB")
             }));
             assert_eq!(
                 monitor
@@ -1220,7 +1345,7 @@ mod tests {
                     .unwrap()
                     .log
                     .iter()
-                    .any(|message| message.contains("[single-bit repaired]")),
+                    .any(|message| message.text.contains("[single-bit repaired]")),
                 repaired
             );
         }
@@ -1402,6 +1527,7 @@ mod tests {
                 .log
                 .back()
                 .unwrap()
+                .text
                 .contains("RX only")
         );
         worker.settings.receive_only = false;

@@ -1,5 +1,5 @@
 use crate::{
-    config::{Settings, Speed, TxFormat},
+    config::{RxFilter, Settings, Speed, TxFormat},
     il2p,
 };
 use anyhow::{Result, bail};
@@ -375,7 +375,7 @@ pub struct Demodulator {
     tones: ToneDetector,
     clock_step: f64,
     rx_bandpass: RxBandpass,
-    rx_bandpass_enabled: bool,
+    rx_filter: RxFilter,
     slicers: Vec<Slicer>,
     sample_index: u64,
     dedup_samples: u64,
@@ -384,6 +384,7 @@ pub struct Demodulator {
     pub stats: DecodeStats,
     pub last_format: TxFormat,
     pub last_repaired: bool,
+    pub last_filtered_sample: f32,
 }
 
 pub(crate) struct ToneEnergy {
@@ -496,27 +497,72 @@ impl Biquad {
         self.delay[1] = self.b[2] * sample - self.a[1] * output;
         output
     }
+
+    fn gain(&self, frequency: f64, sample_rate: u32) -> f64 {
+        let w = TAU * frequency / f64::from(sample_rate);
+        let (s, c) = w.sin_cos();
+        let (s2, c2) = (2.0 * w).sin_cos();
+        let magnitude = |coeff: [f64; 3]| {
+            (coeff[0] + coeff[1] * c + coeff[2] * c2).hypot(coeff[1] * s + coeff[2] * s2)
+        };
+        magnitude(self.b) / magnitude([1.0, self.a[0], self.a[1]])
+    }
 }
 
 struct RxBandpass {
     high_pass: Biquad,
     low_pass: Biquad,
+    extra_high_pass: Biquad,
+    extra_low_pass: Biquad,
+    sharp: bool,
 }
 
 impl RxBandpass {
-    fn new(speed: Speed, rate: u32) -> Self {
-        let (low, high) = match speed {
-            Speed::Vhf1200 => (500.0, 3000.0),
-            Speed::Hf300 => (1200.0, 2200.0),
+    fn new(speed: Speed, rate: u32, filter: RxFilter) -> Self {
+        let (low, high) = match (speed, filter) {
+            (Speed::Vhf1200, RxFilter::Sharp) => (900.0, 2500.0),
+            (Speed::Hf300, RxFilter::Sharp) => (1300.0, 2100.0),
+            (Speed::Vhf1200, _) => (500.0, 3000.0),
+            (Speed::Hf300, _) => (1200.0, 2200.0),
         };
         Self {
             high_pass: Biquad::new(low, rate, true),
             low_pass: Biquad::new(high, rate, false),
+            extra_high_pass: Biquad::new(low, rate, true),
+            extra_low_pass: Biquad::new(high, rate, false),
+            sharp: filter == RxFilter::Sharp,
         }
     }
 
     fn push(&mut self, sample: f64) -> f64 {
-        self.low_pass.push(self.high_pass.push(sample))
+        let sample = self.low_pass.push(self.high_pass.push(sample));
+        if self.sharp {
+            self.extra_low_pass.push(self.extra_high_pass.push(sample))
+        } else {
+            sample
+        }
+    }
+
+    fn gain(&self, frequency: f64, rate: u32) -> f64 {
+        let gain = self.high_pass.gain(frequency, rate) * self.low_pass.gain(frequency, rate);
+        if self.sharp {
+            gain * self.extra_high_pass.gain(frequency, rate)
+                * self.extra_low_pass.gain(frequency, rate)
+        } else {
+            gain
+        }
+    }
+}
+
+/// Magnitude response of the selected decoder filter, in dB.
+pub fn rx_filter_response(filter: RxFilter, speed: Speed, rate: u32, frequency: f64) -> f64 {
+    if filter == RxFilter::Off {
+        0.0
+    } else {
+        20.0 * RxBandpass::new(speed, rate, filter)
+            .gain(frequency, rate)
+            .max(1e-8)
+            .log10()
     }
 }
 
@@ -601,8 +647,8 @@ impl Demodulator {
             sample_rate,
             tones: ToneDetector::new(speed, sample_rate),
             clock_step: f64::from(speed.baud()) / f64::from(sample_rate),
-            rx_bandpass: RxBandpass::new(speed, sample_rate),
-            rx_bandpass_enabled: false,
+            rx_bandpass: RxBandpass::new(speed, sample_rate, RxFilter::Off),
+            rx_filter: RxFilter::Off,
             slicers: [1.0, 0.5, 2.0, 0.25, 4.0]
                 .into_iter()
                 .map(Slicer::new)
@@ -614,6 +660,7 @@ impl Demodulator {
             stats: DecodeStats::default(),
             last_format: TxFormat::Ax25,
             last_repaired: false,
+            last_filtered_sample: 0.0,
         }
     }
 
@@ -624,9 +671,17 @@ impl Demodulator {
     }
 
     pub fn set_rx_bandpass(&mut self, enabled: bool) {
-        if self.rx_bandpass_enabled != enabled {
+        self.set_rx_filter(if enabled {
+            RxFilter::Bandpass
+        } else {
+            RxFilter::Off
+        });
+    }
+
+    pub fn set_rx_filter(&mut self, filter: RxFilter) {
+        if self.rx_filter != filter {
             let steps = self.tones.steps;
-            self.rx_bandpass_enabled = enabled;
+            self.rx_filter = filter;
             self.reset(self.speed, self.sample_rate);
             self.tones.steps = steps;
         }
@@ -639,19 +694,30 @@ impl Demodulator {
     pub fn reset(&mut self, speed: Speed, sample_rate: u32) {
         let stats = self.stats.clone();
         let repair = self.slicers[0].hdlc.repair_enabled;
-        let rx_bandpass_enabled = self.rx_bandpass_enabled;
+        let rx_filter = self.rx_filter;
         *self = Self::new(speed, sample_rate);
-        self.rx_bandpass_enabled = rx_bandpass_enabled;
+        self.rx_filter = rx_filter;
+        self.rx_bandpass = RxBandpass::new(speed, sample_rate, rx_filter);
         self.set_bit_repair(repair);
         self.stats = stats;
     }
 
-    pub fn push(&mut self, sample: f32) -> Option<Vec<u8>> {
-        let sample = if self.rx_bandpass_enabled {
+    fn filter_sample(&mut self, sample: f32) -> f64 {
+        let sample = if self.rx_filter != RxFilter::Off {
             self.rx_bandpass.push(f64::from(sample))
         } else {
             f64::from(sample)
         };
+        self.last_filtered_sample = sample as f32;
+        sample
+    }
+
+    pub fn push_filter_only(&mut self, sample: f32) {
+        self.filter_sample(sample);
+    }
+
+    pub fn push(&mut self, sample: f32) -> Option<Vec<u8>> {
+        let sample = self.filter_sample(sample);
         let ToneEnergy { mark, space, .. } = self.tones.push(sample);
         self.sample_index += 1;
         let old_bad_fcs = self.slicers[0].hdlc.bad_fcs;
@@ -704,7 +770,7 @@ mod tests {
     fn rx_bandpass_attenuates_out_of_band_audio_and_preserves_packet_tones() {
         for speed in [Speed::Vhf1200, Speed::Hf300] {
             let gain = |frequency: f64| {
-                let mut filter = RxBandpass::new(speed, 48_000);
+                let mut filter = RxBandpass::new(speed, 48_000, RxFilter::Bandpass);
                 let mut power = 0.0;
                 for i in 0..9600 {
                     let sample = (TAU * frequency * f64::from(i) / 48_000.0).sin();
@@ -770,7 +836,7 @@ mod tests {
                             "{speed:?} {format:?} {rate} {offset}"
                         );
                         demod.reset(speed, rate);
-                        assert!(demod.rx_bandpass_enabled);
+                        assert_eq!(demod.rx_filter, RxFilter::Bandpass);
                         demod.set_tone_offset(tuning).unwrap();
                     }
                     demod.set_rx_bandpass(false);
@@ -781,6 +847,83 @@ mod tests {
                     assert_eq!(decoded, std::slice::from_ref(&frame));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sharp_filter_response_matches_audio_and_preserves_packets() {
+        let frame = packet();
+        for rate in [8000, 44_100, 48_000, 192_000] {
+            for speed in [Speed::Vhf1200, Speed::Hf300] {
+                for frequency in [100.0, speed.tones().0, speed.tones().1, 3500.0] {
+                    let mut filter = RxBandpass::new(speed, rate, RxFilter::Sharp);
+                    let mut power = 0.0;
+                    for i in 0..rate / 5 {
+                        let sample = (TAU * frequency * f64::from(i) / f64::from(rate)).sin();
+                        let output = filter.push(sample);
+                        if i >= rate / 10 {
+                            power += output * output;
+                        }
+                    }
+                    let measured = (power / f64::from(rate / 10) * 2.0).sqrt();
+                    let predicted = 10f64
+                        .powf(rx_filter_response(RxFilter::Sharp, speed, rate, frequency) / 20.0);
+                    assert!(
+                        (measured - predicted).abs() < 0.015,
+                        "{speed:?} {rate} {frequency}: {measured} vs {predicted}"
+                    );
+                }
+                for format in [TxFormat::Ax25, TxFormat::Il2pCrc] {
+                    let settings = Settings {
+                        speed,
+                        tx_format: format,
+                        ..Settings::default()
+                    };
+                    let samples = modulate_packet(&frame, &settings, rate).unwrap();
+                    let mut demod = Demodulator::new(speed, rate);
+                    demod.set_rx_filter(RxFilter::Sharp);
+                    for _ in 0..2 {
+                        assert_eq!(
+                            samples
+                                .iter()
+                                .filter_map(|&s| demod.push(s))
+                                .collect::<Vec<_>>(),
+                            [frame.clone()],
+                            "{speed:?} {format:?} {rate}"
+                        );
+                        demod.reset(speed, rate);
+                        assert_eq!(demod.rx_filter, RxFilter::Sharp);
+                    }
+                }
+            }
+        }
+        for speed in [Speed::Vhf1200, Speed::Hf300] {
+            for frequency in [200.0, 3500.0] {
+                assert!(
+                    rx_filter_response(RxFilter::Sharp, speed, 48_000, frequency)
+                        < rx_filter_response(RxFilter::Bandpass, speed, 48_000, frequency) - 8.0
+                );
+            }
+        }
+        for offset in [-90.0, 90.0] {
+            let samples = modulate_bits_with_offset(
+                frame_bits(&frame, 45, 15),
+                true,
+                Speed::Hf300,
+                48_000,
+                0.4,
+                offset,
+            );
+            let mut demod = Demodulator::new(Speed::Hf300, 48_000);
+            demod.set_rx_filter(RxFilter::Sharp);
+            demod.set_tone_offset(offset as f32).unwrap();
+            assert_eq!(
+                samples
+                    .into_iter()
+                    .filter_map(|s| demod.push(s))
+                    .collect::<Vec<_>>(),
+                [frame.clone()]
+            );
         }
     }
 
@@ -814,6 +957,32 @@ mod tests {
         assert!(
             improvements > 0,
             "filter should recover at least one case the bypass misses"
+        );
+    }
+
+    #[test]
+    fn sharp_filter_recovers_a_packet_with_out_of_band_interference() {
+        let frame = packet();
+        let rate = 48_000;
+        let samples = modulate(&frame, Speed::Vhf1200, rate, 300, 100, 0.08);
+        let mut recovered = false;
+        for interference in [0.1, 0.2, 0.4, 0.8] {
+            let mut plain = Demodulator::new(Speed::Vhf1200, rate);
+            let mut sharp = Demodulator::new(Speed::Vhf1200, rate);
+            sharp.set_rx_filter(RxFilter::Sharp);
+            let mut plain_frames = Vec::new();
+            let mut sharp_frames = Vec::new();
+            for (i, &sample) in samples.iter().enumerate() {
+                let noise = (TAU * 3500.0 * i as f64 / f64::from(rate)).sin() as f32 * interference;
+                plain_frames.extend(plain.push(sample + noise));
+                sharp_frames.extend(sharp.push(sample + noise));
+            }
+            assert!(sharp_frames.iter().all(|decoded| decoded == &frame));
+            recovered |= plain_frames.is_empty() && sharp_frames == [frame.clone()];
+        }
+        assert!(
+            recovered,
+            "sharp filter should recover an interfered frame missed by bypass"
         );
     }
 

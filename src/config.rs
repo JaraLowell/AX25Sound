@@ -59,6 +59,46 @@ impl TxFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum RxFilter {
+    #[default]
+    Off,
+    Bandpass,
+    Sharp,
+}
+
+impl RxFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Bandpass => "Band-pass",
+            Self::Sharp => "Sharper band-pass",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RxFilter {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Legacy(bool),
+            Current(Current),
+        }
+        #[derive(Deserialize)]
+        enum Current {
+            Off,
+            Bandpass,
+            Sharp,
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Legacy(false) | Stored::Current(Current::Off) => Self::Off,
+            Stored::Legacy(true) | Stored::Current(Current::Bandpass) => Self::Bandpass,
+            Stored::Current(Current::Sharp) => Self::Sharp,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -70,7 +110,9 @@ pub struct Settings {
     pub tx_format: TxFormat,
     pub receive_only: bool,
     pub repair_ax25: bool,
-    pub rx_bandpass: bool,
+    pub rx_bandpass: RxFilter,
+    pub waterfall_refresh_ms: u64,
+    pub waterfall_enabled: bool,
     pub serial_port: Option<String>,
     pub ptt_line: PttLine,
     pub ptt_inverted: bool,
@@ -93,7 +135,9 @@ impl Default for Settings {
             tx_format: TxFormat::Ax25,
             receive_only: false,
             repair_ax25: true,
-            rx_bandpass: false,
+            rx_bandpass: RxFilter::Off,
+            waterfall_refresh_ms: 75,
+            waterfall_enabled: true,
             serial_port: None,
             ptt_line: PttLine::Rts,
             ptt_inverted: false,
@@ -114,6 +158,9 @@ impl Settings {
         }
         if !(5..=95).contains(&self.dcd_threshold) {
             bail!("DCD threshold must be between 5 and 95 percent");
+        }
+        if ![75, 150, 250].contains(&self.waterfall_refresh_ms) {
+            bail!("Waterfall refresh must be 75, 150 or 250 ms");
         }
         if self.tx_delay_ms > 10_000 || self.tx_tail_ms > 10_000 {
             bail!("TX delay and tail must be at most 10000 ms");
@@ -185,6 +232,11 @@ mod tests {
             settings.dcd_threshold = threshold;
             assert!(settings.validate().is_err());
         }
+        settings.dcd_threshold = 30;
+        for refresh in [0, 74, 76, 151, 251] {
+            settings.waterfall_refresh_ms = refresh;
+            assert!(settings.validate().is_err());
+        }
     }
 
     #[test]
@@ -199,10 +251,17 @@ mod tests {
             tx_format: TxFormat::Il2pCrc,
             receive_only: true,
             repair_ax25: false,
-            rx_bandpass: true,
+            rx_bandpass: RxFilter::Sharp,
+            waterfall_refresh_ms: 250,
             dcd_threshold: 42,
             ..Settings::default()
         };
+        for refresh in [75, 150, 250] {
+            settings.waterfall_refresh_ms = refresh;
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap(), settings);
+        }
+        settings.waterfall_enabled = false;
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), settings);
         settings.ptt_inverted = true;
@@ -213,14 +272,26 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("repair_ax25");
         legacy.as_object_mut().unwrap().remove("rx_bandpass");
         legacy.as_object_mut().unwrap().remove("dcd_threshold");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("waterfall_refresh_ms");
+        legacy.as_object_mut().unwrap().remove("waterfall_enabled");
         legacy["squelch_db"] = serde_json::json!(-16.0);
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let migrated = Settings::load(&path).unwrap();
         assert!(migrated.repair_ax25);
-        assert!(!migrated.rx_bandpass);
+        assert_eq!(migrated.rx_bandpass, RxFilter::Off);
         assert_eq!(migrated.dcd_threshold, 30);
+        assert_eq!(migrated.waterfall_refresh_ms, 75);
+        assert!(migrated.waterfall_enabled);
         assert_eq!(migrated.input_device, settings.input_device);
         assert_eq!(migrated.speed, settings.speed);
+        for (legacy_filter, expected) in [(false, RxFilter::Off), (true, RxFilter::Bandpass)] {
+            legacy["rx_bandpass"] = serde_json::json!(legacy_filter);
+            std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().rx_bandpass, expected);
+        }
         std::fs::write(&path, &valid).unwrap();
         settings.slot_ms = 0;
         assert!(settings.save(&path).is_err());

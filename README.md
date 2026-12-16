@@ -57,7 +57,8 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 Windows release builds use the GUI subsystem so starting the app does not open a
-console window. Consequently, `--help` and `--list-devices` output is only
+console window, and include the application icon from `ax25sound.ico`.
+Consequently, `--help` and `--list-devices` output is only
 visible in a console build, such as `cargo run` without `--release`. Linux and
 macOS do not open a separate terminal when launched from a desktop environment.
 
@@ -112,8 +113,8 @@ Half-duplex TX is deferred without fresh input (250 ms timeout), while input is
 pending analysis, and for 200 ms after startup/input recovery, an overrun or TX.
 Persistence and slot time still apply after clear. KISS full-duplex explicitly
 bypasses carrier sensing; do not enable it for a normal single-radio VOX setup.
-The wider slider works live, saves automatically, uses 1% Left/Right steps
-while focused, and allows direct number editing. It never gates decoding.
+The slider works live and saves automatically. Use Up/Down in 1% steps while
+the pointer is over it, or edit the number directly. It never gates decoding.
 Old saved `squelch_db` audio-level thresholds are replaced by the 30% default,
 not reinterpreted as percentages. Floor defaults to -65 dB and changes only display colours.
 
@@ -128,17 +129,30 @@ separately. No input level is shown while stopped or if input goes stale.
 The fixed-width status label keeps the controls in place: LO/HIGH are red,
 and OK is green.
 
-### Optional RX band-pass
+### RX filter
 
-The **RX band-pass** checkbox beside Floor can be toggled while running and
-is saved automatically. It defaults to off, including for existing settings.
-It filters only the selected channel's decoder input, using a second-order
-Butterworth high-pass followed by a second-order Butterworth low-pass:
+The **RX filter** selector can be changed while running and is saved
+automatically. Off is the default; an existing enabled RX band-pass setting
+is retained as Band-pass. The filter affects the decoder and waterfall:
 
-- 1200 baud: 500-3000 Hz.
-- 300 baud: 1200-2200 Hz, allowing the supported +/-100 Hz tone offset.
+| Choice | 1200 baud cutoffs | 300 baud cutoffs | Design |
+|---|---|---|---|
+| Off | - | - | Bypass |
+| Band-pass | 500-3000 Hz | 1200-2200 Hz | Second-order Butterworth high-pass and low-pass |
+| Sharper band-pass | 900-2500 Hz | 1300-2100 Hz | Two cascaded second-order stages at each cutoff |
 
-Raw input levels, clipping warnings, DCD, waterfall and TX are unchanged.
+Cutoffs describe the individual stages, not brick-wall edges. The 300-baud
+range allows the supported +/-100 Hz tone offset. Sharper filtering adds
+attenuation and phase delay even within the passband.
+
+The waterfall shows input through the same filter as the decoder; with Off it shows
+the unfiltered input. Changing the filter clears the displayed history and
+waits for fresh audio. Updates pause if input goes stale.
+The input already includes radio and operating-system processing. A known test
+signal or comparison recording can help assess upstream filtering, but the
+waterfall cannot identify its source or restore missing frequencies.
+
+Raw input levels, clipping warnings, DCD and TX are unchanged.
 There is no receive-audio playback, so this does not change speaker audio or
 external recordings. Switching resets receive synchronization and is logged;
 compare between packets, not midway through a frame. Decoder counters are
@@ -169,20 +183,32 @@ Tone polarity is detected automatically for IL2P reception. AX.25 NRZI also
 tolerates swapped mark/space. Avoid browser/OS speech noise suppression and
 audio enhancements when possible: these can damage packet signals.
 
-The waterfall shows live received audio, newest at the top, approximately 13
-rows/second when the UI is keeping up. Amber markers in a compact bar above
+The waterfall shows filtered receive audio (or raw input when the filter is
+off), newest at the top. **Refresh** selects 75, 150 or 250 ms while running;
+the choice is saved, can be changed live, and defaults to 75 ms for existing
+settings. Slower refresh can reduce GPU use, but the waterfall and status
+display update less often, and short signals may not appear in the waterfall.
+**Off** stops drawing and uploading the waterfall, and is also saved. Status
+updates continue every 250 ms; selecting Off also sets the saved interval to
+250 ms. Select a refresh rate to turn
+the waterfall back on; its history starts fresh. These controls do not change
+audio processing, decoding, DCD or frequency tracking.
+Amber markers in a compact bar above
 the waterfall show the active AFSK
 frequencies; at 300 baud they follow the estimated receive offset, up to
 +/-100 Hz (receive only; TX remains at 1600/1800 Hz). The display floor adjusts
 visualization only.
 The waterfall has a fixed height of 140 logical pixels and stretches to the
 full 0-4 kHz frequency axis, aligned with the tone-marker bar above it.
-It keeps 140 history rows (about ten seconds), with one update per logical
-pixel vertically rather than squeezing a taller history into the strip.
-Only the newest texture row is uploaded to the GPU; history scrolls by changing
-texture coordinates rather than uploading the full image. Automatic GUI refresh
-is every 75 ms while running and every 250 ms while stopped; user interactions
-can repaint immediately, but waterfall uploads remain limited to once per 75 ms.
+It keeps 140 history rows, with one update per logical pixel vertically rather
+than squeezing a taller history into the strip. At a steady refresh rate this
+represents approximately 10.5, 21 or 35 seconds respectively; mixing speeds
+or missed updates changes the time represented.
+The Iced interface uploads the current waterfall image when a new spectrum row
+is available, at most once per selected interval. Automatic status refresh uses
+the chosen interval while running, or 250 ms while stopped or Off; interactions
+can also trigger redraws. GPU use varies by renderer, hardware, and display
+settings.
 These display limits do not slow audio processing, decoding, DCD or receive
 frequency tracking.
 The packet log below uses the remaining window space, growing as the window
@@ -197,7 +223,7 @@ Each value is rounded to a whole number on a logarithmic scale: 0 is -45 dBFS
 or lower, and 30 is 0 dBFS (digital maximum) or higher. A level near 30 can
 indicate clipping, not better reception; these levels do not measure signal
 quality or decoding corrections. They are not whole-packet averages or Dire
-Wolf's audio-level scale. The RX band-pass does not affect them, and samples
+Wolf's audio-level scale. The RX filter does not affect them, and samples
 arriving after decoding are excluded.
 Very short frames or hiss returning before frame detection can include some idle audio.
 AX.25 addresses appear as `SOURCE>DESTINATION,DIGIPEATER`, with SSIDs
@@ -248,7 +274,9 @@ These additional checks apply only to repaired candidates, not clean frames.
 Accepted bytes go to KISS without FCS, exactly like an unrepaired frame.
 
 The UI counts **AX.25 repaired** separately from IL2P FEC and marks repaired
-packets in the receive log. Bad FCS counts the central slicer's initial failed
+packets in the receive log. The status line shows statistics for the selected
+TX format, while RX counts include both formats, which are always decoded in
+parallel. Bad FCS counts the central slicer's initial failed
 checks, including frames subsequently repaired. Accepted/repaired counts are
 deduplicated across the five slicers.
 
