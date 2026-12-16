@@ -2,6 +2,10 @@
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
 )]
+#![allow(
+    non_snake_case,
+    reason = "The executable name matches the product name."
+)]
 
 mod audio;
 mod engine;

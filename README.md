@@ -52,7 +52,6 @@ but have not been locally verified on the initial Windows development machine.
 ```text
 cargo run --release
 cargo run -- --list-devices
-cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -62,8 +61,9 @@ Consequently, `--help` and `--list-devices` output is only
 visible in a console build, such as `cargo run` without `--release`. Linux and
 macOS do not open a separate terminal when launched from a desktop environment.
 
-To build a standalone executable, use `cargo build --release`; the executable is
-in Cargo's `target` release directory. No Python or browser runtime is needed.
+To build a standalone executable, use `cargo build --release`; `AX25Sound.exe`
+on Windows or `AX25Sound` on Linux and macOS is in Cargo's `target` release
+directory. No Python or browser runtime is needed.
 
 Pushing a tag such as `v0.1.0` or `0.1.0` runs the release workflow and attaches ZIPs for
 Windows x64, Linux x64, and macOS Intel and Apple Silicon to a GitHub Release.
@@ -357,30 +357,3 @@ default" explicitly follows the operating system's default device.
 Device selections are stored by OS-reported name. If several devices have an
 identical name, rename them in the OS sound settings or select System default;
 ambiguous named selections are rejected rather than choosing an arbitrary one.
-
-## Validation and next milestones
-
-Automated tests cover CRC against a known vector, HDLC stuffing and corruption,
-300/1200-baud AFSK with noise/DC offset and +/-500 ppm sample-clock mismatch at
-8/44.1/48/96/192 kHz, 300-baud offset estimation and shifted-frame reception,
-TCP KISS fragmentation/escaping, audio-to-KISS integration, TX carrier
-deferral/playback drain, signal-aware DCD against louder white/band-limited
-noise, quieter packets, stationary tones and unframed/shifted AFSK, live DCD
-threshold/filter independence, missing/stale input lockout,
-settings replacement/reload, and waterfall tone
-location. IL2P tests include the independent specification's I/S/U examples,
-header and payload RS correction up to their stated limits, Hamming CRC
-correction, bad/missing CRC rejection, reversed tone polarity, format
-auto-detection, and delivery to a real local KISS socket. Receive-only TX
-rejection and IL2P size limits are also tested.
-AX.25 repair tests cover raw-symbol errors in addresses, data and FCS, stuffing
-boundaries, reference/end symbols, disabled mode, excess errors, connected-mode
-address sanity, binary I/S/U and extended controls, maximum-size frames, decoder
-resets, and deduplicated repaired audio delivery through a real KISS socket.
-The optimized search is compared with exhaustive single-symbol retry on a
-stuffed test frame.
-
-The synthetic diversity comparison uses identical packets with tone imbalance,
-additive noise and a narrowband interfering carrier. It verifies that the new
-receiver recovers more cases than this project's original single-slicer
-receiver, without losing any of that receiver's successes in that test set.

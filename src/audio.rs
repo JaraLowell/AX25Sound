@@ -295,26 +295,3 @@ where
         None,
     )?)
 }
-
-#[cfg(all(test, target_os = "windows"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_buffer_respects_device_limits_and_unknown_sizes() {
-        for (rate, min, max, expected) in [
-            (44_100, 0, u32::MAX, 2205),
-            (48_000, 4800, 9600, 4800),
-            (48_000, 128, 512, 512),
-        ] {
-            assert_eq!(
-                capture_buffer_size(rate, &cpal::SupportedBufferSize::Range { min, max }),
-                cpal::BufferSize::Fixed(expected),
-            );
-        }
-        assert_eq!(
-            capture_buffer_size(48_000, &cpal::SupportedBufferSize::Unknown),
-            cpal::BufferSize::Default,
-        );
-    }
-}

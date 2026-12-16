@@ -57,10 +57,10 @@ jobs:
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path "target/${{ matrix.target }}/release/ax25sound.exe", "README.md" -DestinationPath "${{ matrix.asset }}.zip"
+        run: Compress-Archive -Path "target/${{ matrix.target }}/release/AX25Sound.exe", "README.md" -DestinationPath "${{ matrix.asset }}.zip"
       - name: Package Linux and macOS
         if: runner.os != 'Windows'
-        run: zip -j "${{ matrix.asset }}.zip" "target/${{ matrix.target }}/release/ax25sound" README.md
+        run: zip -j "${{ matrix.asset }}.zip" "target/${{ matrix.target }}/release/AX25Sound" README.md
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}

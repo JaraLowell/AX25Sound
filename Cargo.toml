@@ -1,9 +1,21 @@
 [package]
-name = "ax25sound"
+name = "AX25Sound"
 version = "1.0.1"
 edition = "2024"
 description = "Native sound-card AX.25 packet modem with KISS TCP and a waterfall"
 license = "MIT"
+
+[lib]
+name = "ax25sound"
+
+# Windows Explorer → Properties → Details. FileVersion / ProductVersion
+[package.metadata.winresource]
+CompanyName = "Jara Lowell"
+FileDescription = "AX25 Sound Modem"
+ProductName = "AX25 Sound Modem"
+InternalName = "AX25Sound"
+OriginalFilename = "AX25Sound.exe"
+LegalCopyright = "MIT"
 
 [dependencies]
 anyhow = "1"
