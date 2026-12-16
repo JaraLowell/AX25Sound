@@ -34,6 +34,9 @@ frames are carried unchanged; your KISS host handles connections, addressing,
 retries and routing. The modem does not interpret APRS or reject a frame based
 on its information field.
 
+Tested with **Signalink™ USB** from Tigertronics Radio (4 MY PEOPLE)
+https://www.passion-radio.com/hf-accessories/signalusb-1455.html
+
 ## Build and run
 
 Install stable Rust with Cargo. Windows requires the MSVC C++ build tools and
