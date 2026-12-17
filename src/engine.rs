@@ -27,24 +27,18 @@ const DCD_HOLD: Duration = Duration::from_millis(200);
 const DCD_INPUT_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_LOG_ENTRIES: usize = 1000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputLevel {
-    Low,
-    Ok,
-    High,
-}
-
 #[derive(Default)]
 struct InputLevelMeter {
     last_input: Option<Instant>,
     peaks: VecDeque<(Instant, f32)>,
-    input_db: f32,
+    minima: VecDeque<(Instant, f32)>,
+    maxima: VecDeque<(Instant, f32)>,
 }
 
 impl InputLevelMeter {
-    fn update(&mut self, input_db: f32, peak: f32, now: Instant) {
+    fn update(&mut self, min: f32, max: f32, now: Instant) {
         self.last_input = Some(now);
-        self.input_db = input_db;
+        let peak = min.abs().max(max.abs());
         // A decreasing queue keeps the rolling one-second maximum at the front.
         while self
             .peaks
@@ -57,6 +51,29 @@ impl InputLevelMeter {
             self.peaks.pop_back();
         }
         self.peaks.push_back((now, peak));
+
+        while self
+            .minima
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= Duration::from_secs(2))
+        {
+            self.minima.pop_front();
+        }
+        while self
+            .maxima
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= Duration::from_secs(2))
+        {
+            self.maxima.pop_front();
+        }
+        while self.minima.back().is_some_and(|(_, value)| *value >= min) {
+            self.minima.pop_back();
+        }
+        while self.maxima.back().is_some_and(|(_, value)| *value <= max) {
+            self.maxima.pop_back();
+        }
+        self.minima.push_back((now, min));
+        self.maxima.push_back((now, max));
     }
 
     fn peak_db(&self, now: Instant) -> f32 {
@@ -68,17 +85,23 @@ impl InputLevelMeter {
         20.0 * peak.max(1e-5).log10()
     }
 
-    fn level(&self, now: Instant) -> Option<InputLevel> {
+    fn level(&self, now: Instant) -> Option<u32> {
         if now.duration_since(self.last_input?) >= Duration::from_secs(1) {
             return None;
         }
-        if self.peak_db(now) >= -0.5 {
-            Some(InputLevel::High)
-        } else if self.input_db < -45.0 {
-            Some(InputLevel::Low)
-        } else {
-            Some(InputLevel::Ok)
-        }
+        let min = self
+            .minima
+            .iter()
+            .find(|(time, _)| now.duration_since(*time) < Duration::from_secs(2))?
+            .1
+            .min(0.0);
+        let max = self
+            .maxima
+            .iter()
+            .find(|(time, _)| now.duration_since(*time) < Duration::from_secs(2))?
+            .1
+            .max(0.0);
+        Some(((max - min) * 75.0) as u32)
     }
 }
 
@@ -145,7 +168,7 @@ pub struct Monitor {
     pub queued: usize,
     pub input_db: f32,
     pub input_peak_db: f32,
-    pub input_level: Option<InputLevel>,
+    pub input_level: Option<u32>,
     pub dcd_threshold: u8,
     pub dcd_valid: bool,
     pub rx_bandpass: RxFilter,
@@ -537,7 +560,7 @@ impl Worker {
     fn reset_dcd(&mut self) -> Result<()> {
         self.dcd = DcdDetector::new(self.settings.speed, self.spectrum.sample_rate);
         self.dcd.set_tone_offset(self.spectrum.tone_offset_hz)?;
-        self.input_level_meter.last_input = None;
+        self.input_level_meter = InputLevelMeter::default();
         self.quiet_since = Instant::now();
         Ok(())
     }
@@ -564,10 +587,12 @@ impl Worker {
         }
         let power = block.iter().map(|x| x * x).sum::<f32>() / block.len() as f32;
         let db = 10.0 * power.max(1e-10).log10();
-        let peak = block
+        let (min, max) = block
             .iter()
-            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-        self.input_level_meter.update(db, peak, Instant::now());
+            .fold((0.0_f32, 0.0_f32), |(min, max), &sample| {
+                (min.min(sample), max.max(sample))
+            });
+        self.input_level_meter.update(min, max, Instant::now());
         self.monitor.lock().expect("monitor poisoned").input_db = db;
         let mut quality = 0.0_f32;
         for &sample in block {
@@ -971,6 +996,25 @@ fn estimate_afsk_offset(power: &[f32], sample_rate: u32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_level_uses_two_second_peak_to_peak_range() {
+        let now = Instant::now();
+        let mut meter = InputLevelMeter::default();
+        assert_eq!(meter.level(now), None);
+        meter.update(-0.5, 0.5, now);
+        assert_eq!(meter.level(now), Some(75));
+        meter.update(-2.0 / 3.0, 2.0 / 3.0, now + Duration::from_millis(500));
+        assert_eq!(meter.level(now + Duration::from_millis(500)), Some(100));
+        meter.update(-1.0, 1.0, now + Duration::from_secs(1));
+        assert_eq!(meter.level(now + Duration::from_secs(1)), Some(150));
+        meter.update(-0.1, 0.1, now + Duration::from_millis(2999));
+        assert_eq!(meter.level(now + Duration::from_millis(2999)), Some(150));
+        assert_eq!(meter.level(now + Duration::from_secs(3)), Some(15));
+        meter.update(-0.1, 0.1, now + Duration::from_secs(3));
+        assert_eq!(meter.level(now + Duration::from_secs(3)), Some(15));
+        assert_eq!(meter.level(now + Duration::from_secs(4)), None);
+    }
 
     #[test]
     fn monitor_formats_tx_and_rx_frames_safely() {

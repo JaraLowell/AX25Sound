@@ -90,7 +90,7 @@ depend on system libraries. The macOS binaries are unsigned and not notarized.
 4. Press **Start modem**. Connect your packet application to KISS TCP
    `127.0.0.1`, port `8001`, channel/port `0`. The listener is available only
    while the modem is running. It is intentionally not exposed to the LAN.
-5. Adjust radio receive audio to avoid clipping. The dBFS display measures
+5. Adjust radio receive audio to avoid clipping. The input meter measures
    received audio level, not channel occupancy. Start **DCD threshold** at 30%
    and check that idle hiss shows CLEAR while actual packets show BUSY, even
    when packets are quieter than the hiss. The waterfall is not a squelch control.
@@ -121,16 +121,22 @@ the pointer is over it, or edit the number directly. It never gates decoding.
 Old saved `squelch_db` audio-level thresholds are replaced by the 30% default,
 not reinterpreted as percentages. Floor defaults to -65 dB and changes only display colours.
 
-The **Input** indicator includes all received audio, including idle static:
-LO means the latest block's average is below -45 dBFS, HIGH means a sample
-reached -0.5 dBFS or higher within the last second, and OK means neither warning
-applies. These are level guidelines, not a signal-to-noise or decode-quality
-measurement. Squelched silence can show LOW, and OK cannot rule out clipping
-earlier in the audio path. Use actual packet audio to set levels and leave
-headroom for peaks. Average and one-second maximum peak levels are displayed
+The **Input** meter includes all received audio, including idle static. Its
+peak-to-peak level is measured over the most recent two seconds. The bar moves
+left or right from the suggested center, with outer markers bracketing the
+green target range. Outside that range it is yellow, becoming red at very high
+levels. The status shows BAD LOW, LOW, OK, HIGH or BAD HIGH. These are input
+level guides, not a guarantee of reception. A separate `NEAR CLIP` warning
+appears if a sample reached -0.5 dBFS or higher within the last second. This
+warning does not prove clipping occurred.
+
+These are level guidelines, not a signal-to-noise or decode-quality
+measurement; a low-level signal may decode and a green level may contain only
+hiss. Upstream clipping cannot be detected here. With radio squelch enabled,
+LOW or BAD LOW can be normal between packets; adjust using real packet audio
+and leave headroom for peaks. Check that DCD responds to actual packets rather
+than idle hiss. Average and one-second maximum peak dBFS remain visible
 separately. No input level is shown while stopped or if input goes stale.
-The fixed-width status label keeps the controls in place: LO/HIGH are red,
-and OK is green.
 
 ### RX filter
 

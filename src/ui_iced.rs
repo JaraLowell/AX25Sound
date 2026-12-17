@@ -1,8 +1,6 @@
 use crate::{
     audio,
-    engine::{
-        Engine, FrameDirection, InputLevel, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SharedMonitor,
-    },
+    engine::{Engine, FrameDirection, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SharedMonitor},
     waterfall::{PLOT_BACKGROUND, ROWS, Waterfall},
 };
 use anyhow::Context;
@@ -31,6 +29,26 @@ const TEXT_SIZE: f32 = 14.0;
 const AUDIO_MENU_WIDTH: f32 = 600.0;
 const POSITIVE_COLOR: Color = Color::from_rgb8(144, 238, 144);
 const SALMON_COLOR: Color = Color::from_rgb8(250, 160, 150);
+
+fn input_level_color(level: u32) -> Color {
+    if level > 135 {
+        Color::from_rgb8(255, 120, 120)
+    } else if !(80..120).contains(&level) {
+        Color::from_rgb8(255, 220, 80)
+    } else {
+        POSITIVE_COLOR
+    }
+}
+
+fn input_level_description(level: u32) -> &'static str {
+    match level {
+        0..=49 => "BAD LOW",
+        50..=79 => "LOW",
+        80..=119 => "OK",
+        120..=135 => "HIGH",
+        _ => "BAD HIGH",
+    }
+}
 
 fn window_icon() -> anyhow::Result<window::Icon> {
     let pixels = ::image::load_from_memory_with_format(
@@ -590,13 +608,13 @@ impl App {
                             .color(Color::from_rgb8(255, 120, 120)));
         }
 
-        let (level_text, level_color) = match self.state.input_level {
-            Some(InputLevel::Low) if running => ("LO", Color::from_rgb8(255, 120, 120)),
-            Some(InputLevel::Ok) if running => ("OK", POSITIVE_COLOR),
-            Some(InputLevel::High) if running => ("HIGH", Color::from_rgb8(255, 120, 120)),
-            _ => ("--", Color::from_rgb8(150, 150, 150)),
+        let level = self.state.input_level.filter(|_| running);
+        let (level_text, level_color) = match level {
+            Some(level) => (input_level_description(level), input_level_color(level)),
+            None => ("--", Color::from_rgb8(150, 150, 150)),
         };
-        let levels = if running && self.state.input_level.is_some() {
+        let near_clip = level.is_some() && self.state.input_peak_db >= -0.5;
+        let levels = if running && level.is_some() {
             format!(
                 "Avg {:.0} / Peak {:.1} dBFS",
                 self.state.input_db, self.state.input_peak_db
@@ -607,9 +625,18 @@ impl App {
         let mut header = row![
             text("RX WATERFALL"),
             text(levels),
-            hint(text(format!("Input {level_text}"))
-                .width(78)
-                .color(level_color), "LO: average below -45 dBFS, including squelched silence. HIGH: a peak reached -0.5 dBFS. Peak is the maximum over the last second. OK indicates level, not signal quality or freedom from upstream distortion."),
+            hint(
+                row![
+                    text(format!("Input {level_text}")).width(140).color(level_color),
+                    canvas(InputMeter { level, color: level_color }).width(90).height(12),
+                    text(if near_clip { "NEAR CLIP" } else { "" })
+                        .width(75)
+                        .color(Color::from_rgb8(255, 120, 120)),
+                ]
+                .spacing(4)
+                .align_y(iced::Alignment::Center),
+                "The bar shows recent input level, moving left or right from the suggested center. Aim between the outer marks using actual packet audio. LOW or BAD LOW can be normal when the radio is squelched. Hiss can be louder than packets. NEAR CLIP warns of a peak close to the digital limit; it does not prove clipping. This is not a measure of decode quality and cannot detect upstream distortion.",
+            ),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
@@ -620,13 +647,6 @@ impl App {
             )));
         }
         header = header
-            .push(text("Floor"))
-            .push(
-                slider(-100.0..=-30.0, self.waterfall_floor, Message::Floor)
-                    .step(1.0_f32)
-                    .width(100),
-            )
-            .push(text(format!("{:.0} dB", self.waterfall_floor)))
             .push(text("DCD threshold"))
             .push(hint(
                 slider(5..=95, self.settings.dcd_threshold, Message::Dcd)
@@ -654,6 +674,11 @@ impl App {
             refresh_button("150 ms", Some(150), &self.settings),
             refresh_button("250 ms", Some(250), &self.settings),
             refresh_button("Off", None, &self.settings),
+            text("Floor"),
+            slider(-100.0..=-30.0, self.waterfall_floor, Message::Floor)
+                .step(1.0_f32)
+                .width(100),
+            text(format!("{:.0} dB", self.waterfall_floor)),
         ]
         .spacing(5)
         .align_y(iced::Alignment::Center);
@@ -1047,6 +1072,53 @@ struct Markers {
 
 struct Axis;
 
+struct InputMeter {
+    level: Option<u32>,
+    color: Color,
+}
+
+fn input_meter_x(level: u32, width: f32) -> f32 {
+    width * level.saturating_sub(50).min(100) as f32 / 100.0
+}
+
+impl canvas::Program<Message> for InputMeter {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        frame.fill_rectangle(iced::Point::ORIGIN, bounds.size(), PLOT_BACKGROUND);
+        if let Some(level) = self.level {
+            let center = input_meter_x(100, bounds.width);
+            let position = input_meter_x(level, bounds.width);
+            frame.fill_rectangle(
+                iced::Point::new(position.min(center), 0.0),
+                iced::Size::new((position - center).abs(), bounds.height),
+                self.color,
+            );
+        }
+        for boundary in [80, 120] {
+            frame.fill_rectangle(
+                iced::Point::new(input_meter_x(boundary, bounds.width), 0.0),
+                iced::Size::new(1.0, bounds.height),
+                Color::from_rgb8(150, 150, 150),
+            );
+        }
+        frame.fill_rectangle(
+            iced::Point::new(input_meter_x(100, bounds.width), 0.0),
+            iced::Size::new(1.0, bounds.height),
+            Color::WHITE,
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
 fn frequency_x(hz: f32, width: f32) -> f32 {
     hz / SPECTRUM_HZ * width
 }
@@ -1123,6 +1195,49 @@ impl canvas::Program<Message> for Markers {
 mod tests {
     use super::*;
     use iced::advanced::renderer::{Headless, Renderer as _};
+
+    #[test]
+    fn input_level_colors_highlight_target_range() {
+        let yellow = Color::from_rgb8(255, 220, 80);
+        let red = Color::from_rgb8(255, 120, 120);
+        assert_eq!(input_level_color(79), yellow);
+        assert_eq!(input_level_color(80), POSITIVE_COLOR);
+        assert_eq!(input_level_color(119), POSITIVE_COLOR);
+        assert_eq!(input_level_color(120), yellow);
+        assert_eq!(input_level_color(135), yellow);
+        assert_eq!(input_level_color(136), red);
+    }
+
+    #[test]
+    fn input_level_guidance_uses_agreed_ranges() {
+        for (level, expected) in [
+            (49, "BAD LOW"),
+            (50, "LOW"),
+            (79, "LOW"),
+            (80, "OK"),
+            (119, "OK"),
+            (120, "HIGH"),
+            (135, "HIGH"),
+            (136, "BAD HIGH"),
+        ] {
+            assert_eq!(input_level_description(level), expected);
+        }
+    }
+
+    #[test]
+    fn input_meter_centers_on_100_and_limits_extremes() {
+        for (level, expected) in [
+            (0, 0.0),
+            (50, 0.0),
+            (80, 30.0),
+            (100, 50.0),
+            (120, 70.0),
+            (150, 100.0),
+            (200, 100.0),
+        ] {
+            assert_eq!(input_meter_x(level, 100.0), expected);
+        }
+    }
 
     #[test]
     fn waterfall_fills_available_width_and_scrolls_one_row_per_update() {
