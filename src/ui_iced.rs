@@ -4,7 +4,7 @@ use crate::{
     waterfall::{PLOT_BACKGROUND, ROWS, Waterfall},
 };
 use anyhow::Context;
-use ax25sound::config::{PttLine, RxFilter, Settings, Speed, TxFormat};
+use ax25sound::config::{CustomFilter, PttLine, RxFilter, Settings, Speed, TxFormat};
 use iced::{
     Color, ContentFit, Element, Length, Rectangle, Subscription, Task, Theme,
     advanced::{
@@ -12,8 +12,8 @@ use iced::{
         widget::{Operation, Tree},
     },
     widget::{
-        Space, button, canvas, checkbox, column, container, image, pick_list, row, scrollable,
-        slider, text, text_input, tooltip,
+        Space, button, canvas, checkbox, column, container, image, opaque, pick_list, row,
+        scrollable, slider, stack, text, text_input, tooltip,
     },
     window,
 };
@@ -29,6 +29,16 @@ const TEXT_SIZE: f32 = 14.0;
 const AUDIO_MENU_WIDTH: f32 = 600.0;
 const POSITIVE_COLOR: Color = Color::from_rgb8(144, 238, 144);
 const SALMON_COLOR: Color = Color::from_rgb8(250, 160, 150);
+
+fn validate_test_settings(settings: &Settings) -> anyhow::Result<()> {
+    if settings.input_device.is_none()
+        || (!settings.receive_only && settings.output_device.is_none())
+        || settings.serial_port.is_some()
+    {
+        anyhow::bail!("Test instance requires explicitly selected audio devices and no serial PTT");
+    }
+    Ok(())
+}
 
 fn input_level_color(level: u32) -> Color {
     if level > 135 {
@@ -62,24 +72,32 @@ fn window_icon() -> anyhow::Result<window::Icon> {
         .context("Failed to create application window icon")
 }
 
-pub fn run(path: PathBuf) -> anyhow::Result<()> {
+pub fn run(path: PathBuf, kiss_port: u16, test_instance: bool, start: bool) -> anyhow::Result<()> {
     let icon = window_icon()?;
-    iced::application(move || App::new(path.clone()), App::update, App::view)
-        .title("AX25Sound - Packet Radio Modem")
-        .settings(iced::Settings {
-            default_text_size: TEXT_SIZE.into(),
-            ..Default::default()
-        })
-        .window(window::Settings {
-            size: iced::Size::new(993.0, 634.0),
-            min_size: Some(iced::Size::new(900.0, 620.0)),
-            exit_on_close_request: false,
-            icon: Some(icon),
-            ..Default::default()
-        })
-        .theme(|_: &App| Theme::Dark)
-        .subscription(App::subscription)
-        .run()?;
+    iced::application(
+        move || App::new(path.clone(), kiss_port, test_instance, start),
+        App::update,
+        App::view,
+    )
+    .title(if test_instance {
+        "AX25Sound - Experimental test instance"
+    } else {
+        "AX25Sound - Packet Radio Modem"
+    })
+    .settings(iced::Settings {
+        default_text_size: TEXT_SIZE.into(),
+        ..Default::default()
+    })
+    .window(window::Settings {
+        size: iced::Size::new(993.0, 634.0),
+        min_size: Some(iced::Size::new(900.0, 620.0)),
+        exit_on_close_request: false,
+        icon: Some(icon),
+        ..Default::default()
+    })
+    .theme(|_: &App| Theme::Dark)
+    .subscription(App::subscription)
+    .run()?;
     Ok(())
 }
 
@@ -134,6 +152,12 @@ enum Message {
     Speed(Choice<Speed>),
     Format(Choice<TxFormat>),
     Filter(Choice<RxFilter>),
+    EditCustom,
+    CustomLow(String),
+    CustomHigh(String),
+    CustomSharp(bool),
+    ApplyCustom,
+    CancelCustom,
     PttLine(Choice<PttLine>),
     ReceiveOnly(bool),
     PttInverted(bool),
@@ -146,9 +170,19 @@ enum Message {
     Refresh(Option<u64>),
 }
 
+struct CustomDialog {
+    speed: Speed,
+    low: String,
+    high: String,
+    sharp: bool,
+    error: Option<String>,
+}
+
 struct App {
     settings: Settings,
     path: PathBuf,
+    kiss_port: u16,
+    test_instance: bool,
     load_failed: bool,
     dirty_since: Option<Instant>,
     devices: audio::Devices,
@@ -160,11 +194,13 @@ struct App {
     error: Option<String>,
     expanded: bool,
     numbers: [String; 7],
+    custom_dialog: Option<CustomDialog>,
 }
 
 impl App {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, kiss_port: u16, test_instance: bool, start: bool) -> Self {
         let monitor = Arc::new(Mutex::new(Monitor::default()));
+        let missing_settings = matches!(path.try_exists(), Ok(false));
         let (settings, load_failed, error) = match Settings::load(&path) {
             Ok(settings) => (settings, false, None),
             Err(error) => (Settings::default(), true, Some(format!("{error:#}"))),
@@ -173,6 +209,8 @@ impl App {
         let mut app = Self {
             settings,
             path,
+            kiss_port,
+            test_instance,
             load_failed,
             dirty_since: None,
             devices: audio::Devices::default(),
@@ -184,13 +222,28 @@ impl App {
             error,
             expanded: false,
             numbers,
+            custom_dialog: None,
         };
         app.refresh_devices();
         app.monitor
             .lock()
             .expect("monitor poisoned")
-            .message("Ready.");
+            .message(if test_instance {
+                "Experimental test instance: use isolated audio devices; serial PTT is disabled."
+            } else {
+                "Ready."
+            });
         app.state = app.monitor.lock().expect("monitor poisoned").clone();
+        if start {
+            if missing_settings {
+                app.report(anyhow::anyhow!(
+                    "Cannot start automatically: configure and save settings first"
+                ));
+            } else {
+                app.start();
+                app.state = app.monitor.lock().expect("monitor poisoned").clone();
+            }
+        }
         app
     }
 
@@ -248,7 +301,13 @@ impl App {
         if self.engine.is_some() || self.load_failed || !self.numbers_valid() || !self.save() {
             return;
         }
-        match Engine::start(self.settings.clone(), self.monitor.clone()) {
+        if self.test_instance
+            && let Err(error) = validate_test_settings(&self.settings)
+        {
+            self.report(error);
+            return;
+        }
+        match Engine::start(self.settings.clone(), self.monitor.clone(), self.kiss_port) {
             Ok(engine) => {
                 self.engine = Some(engine);
                 self.error = None;
@@ -355,7 +414,13 @@ impl App {
             Message::Serial(choice) if !self.state.running && !self.settings.receive_only => {
                 self.settings.serial_port = choice.value
             }
-            Message::Speed(choice) if !self.state.running => self.settings.speed = choice.value,
+            Message::Speed(choice) if !self.state.running => {
+                self.settings.speed = choice.value;
+                if matches!(self.settings.rx_bandpass, RxFilter::Custom(_)) {
+                    self.settings.rx_bandpass =
+                        RxFilter::Custom(self.settings.custom_filters.get(choice.value));
+                }
+            }
             Message::Format(choice) if !self.state.running => {
                 self.settings.tx_format = choice.value
             }
@@ -391,11 +456,52 @@ impl App {
                 self.set_number(field, value)
             }
             Message::Filter(choice) if choice.value != self.settings.rx_bandpass => {
+                if let RxFilter::Custom(filter) = choice.value
+                    && self.state.running
+                {
+                    let result = self
+                        .state
+                        .input_rate
+                        .context("Input sample rate is unavailable")
+                        .and_then(|rate| filter.validate_rate(rate));
+                    if let Err(error) = result {
+                        self.report(error);
+                        return Task::none();
+                    }
+                }
                 self.settings.rx_bandpass = choice.value;
                 let mut state = self.monitor.lock().expect("monitor poisoned");
                 state.rx_bandpass = choice.value;
                 self.waterfall.clear(state.spectrum_sequence);
             }
+            Message::EditCustom => {
+                let speed = self.settings.speed;
+                let filter = self.settings.custom_filters.get(speed);
+                self.custom_dialog = Some(CustomDialog {
+                    speed,
+                    low: filter.low_hz.to_string(),
+                    high: filter.high_hz.to_string(),
+                    sharp: filter.sharp,
+                    error: None,
+                });
+            }
+            Message::CustomLow(value) => {
+                if let Some(dialog) = &mut self.custom_dialog {
+                    dialog.low = value;
+                }
+            }
+            Message::CustomHigh(value) => {
+                if let Some(dialog) = &mut self.custom_dialog {
+                    dialog.high = value;
+                }
+            }
+            Message::CustomSharp(value) => {
+                if let Some(dialog) = &mut self.custom_dialog {
+                    dialog.sharp = value;
+                }
+            }
+            Message::CancelCustom => self.custom_dialog = None,
+            Message::ApplyCustom => self.apply_custom_filter(),
             Message::Refresh(Some(ms)) => {
                 self.settings.waterfall_refresh_ms = ms;
                 self.settings.waterfall_enabled = true;
@@ -414,6 +520,62 @@ impl App {
         self.state = current;
         Task::none()
     }
+
+    fn apply_custom_filter(&mut self) {
+        let Some(dialog) = &self.custom_dialog else {
+            return;
+        };
+        let result = (|| -> anyhow::Result<Settings> {
+            anyhow::ensure!(
+                dialog.speed == self.settings.speed,
+                "Modem mode changed; reopen the custom filter"
+            );
+            let filter = CustomFilter {
+                low_hz: dialog
+                    .low
+                    .parse()
+                    .context("Enter a whole-number low cutoff in Hz")?,
+                high_hz: dialog
+                    .high
+                    .parse()
+                    .context("Enter a whole-number high cutoff in Hz")?,
+                sharp: dialog.sharp,
+            };
+            filter.validate()?;
+            if self.state.running {
+                filter.validate_rate(
+                    self.state
+                        .input_rate
+                        .context("Input sample rate is unavailable")?,
+                )?;
+            }
+            anyhow::ensure!(
+                !self.load_failed,
+                "Resolve the settings load error before saving"
+            );
+            let mut settings = self.settings.clone();
+            settings.custom_filters.set(dialog.speed, filter);
+            settings.rx_bandpass = RxFilter::Custom(filter);
+            settings.save(&self.path)?;
+            Ok(settings)
+        })();
+        match result {
+            Ok(settings) => {
+                self.settings = settings;
+                self.dirty_since = None;
+                let mut state = self.monitor.lock().expect("monitor poisoned");
+                state.rx_bandpass = self.settings.rx_bandpass;
+                self.waterfall.clear(state.spectrum_sequence);
+                self.custom_dialog = None;
+            }
+            Err(error) => {
+                if let Some(dialog) = &mut self.custom_dialog {
+                    dialog.error = Some(format!("{error:#}"));
+                }
+            }
+        }
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let running = self.state.running;
         let controls = row![
@@ -442,12 +604,16 @@ impl App {
             } else {
                 Color::from_rgb8(150, 150, 150)
             }), "Packet-tone and symbol-timing carrier sense, independent of successful decoding. BUSY holds for 200 ms. DCD -- means unavailable (including half-duplex TX); missing or stale RX audio defers half-duplex TX. CLEAR is not permission to transmit: listen first. KISS full-duplex bypasses carrier sensing."),
-            text("KISS TCP 127.0.0.1:8001 | port 0"),
+            text(format!("KISS TCP 127.0.0.1:{} | port 0", self.kiss_port)),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
 
-        let speeds = [Speed::Vhf1200, Speed::Hf300]
+        let mut available_speeds = vec![Speed::Afsk1200, Speed::Afsk300];
+        if self.test_instance {
+            available_speeds.extend([Speed::Afsk600, Speed::Afsk2400]);
+        }
+        let speeds = available_speeds
             .into_iter()
             .map(|value| Choice::new(value, value.label()))
             .collect::<Vec<_>>();
@@ -640,7 +806,7 @@ impl App {
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
-        if self.settings.speed == Speed::Hf300 {
+        if self.settings.speed == Speed::Afsk300 {
             header = header.push(text(format!(
                 "AFSK offset {:+.0} Hz",
                 self.state.tone_offset_hz
@@ -656,10 +822,15 @@ impl App {
             ))
             .push(self.number_input(Number::Dcd, true, 42))
             .push(text("%"));
-        let filters = [RxFilter::Off, RxFilter::Bandpass, RxFilter::Sharp]
-            .into_iter()
-            .map(|value| Choice::new(value, value.label()))
-            .collect::<Vec<_>>();
+        let filters = [
+            RxFilter::Off,
+            RxFilter::Bandpass,
+            RxFilter::Sharp,
+            RxFilter::Custom(self.settings.custom_filters.get(self.settings.speed)),
+        ]
+        .into_iter()
+        .map(|value| Choice::new(value, value.label()))
+        .collect::<Vec<_>>();
         let filter = row![
             text("RX filter"),
             choice_picker(
@@ -669,6 +840,7 @@ impl App {
                 Message::Filter,
                 150
             ),
+            compact_button("Custom...").on_press(Message::EditCustom),
             text("Refresh"),
             refresh_button("75 ms", Some(75), &self.settings),
             refresh_button("150 ms", Some(150), &self.settings),
@@ -729,11 +901,56 @@ impl App {
             } else {
                 "AX.25 + IL2P/CRC  |  Settings auto-save"
             }));
-        container(content)
+        let main: Element<'_, Message> = container(content)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(8)
-            .into()
+            .into();
+        if let Some(dialog) = &self.custom_dialog {
+            let mut fields = column![
+                text(format!("Custom RX filter - {}", dialog.speed.label())).size(18),
+                text("Cutoffs in Hz (the filter is not a brick wall):"),
+                row![
+                    text("Low"),
+                    text_input("Hz", &dialog.low)
+                        .on_input(Message::CustomLow)
+                        .width(90),
+                    text("High"),
+                    text_input("Hz", &dialog.high)
+                        .on_input(Message::CustomHigh)
+                        .width(90),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                checkbox(dialog.sharp)
+                    .label("Sharper filtering")
+                    .on_toggle(Message::CustomSharp),
+                text("Narrow filters can distort or remove packet signals. DCD is unaffected."),
+            ]
+            .spacing(12);
+            if let Some(error) = &dialog.error {
+                fields = fields.push(text(error).color(SALMON_COLOR));
+            }
+            fields = fields.push(
+                row![
+                    button("Apply").on_press(Message::ApplyCustom),
+                    button("Cancel").on_press(Message::CancelCustom)
+                ]
+                .spacing(10),
+            );
+            let modal = container(container(fields).padding(20).style(container::rounded_box))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.65).into()),
+                    ..Default::default()
+                });
+            stack![main, opaque(modal)].into()
+        } else {
+            main
+        }
     }
 
     fn number_input(&self, field: Number, enabled: bool, width: u32) -> Element<'_, Message> {
@@ -1045,7 +1262,7 @@ fn waterfall_panel<'a>(
     };
     let marker = canvas(Markers {
         tones: settings.speed.tones(),
-        offset: if settings.speed == Speed::Hf300 {
+        offset: if settings.speed == Speed::Afsk300 {
             state.tone_offset_hz
         } else {
             0.0
@@ -1195,6 +1412,159 @@ impl canvas::Program<Message> for Markers {
 mod tests {
     use super::*;
     use iced::advanced::renderer::{Headless, Renderer as _};
+
+    #[test]
+    fn custom_dialog_saves_only_valid_filters_for_selected_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut app = App::new(path.clone(), 8002, true, false);
+        let _ = app.update(Message::EditCustom);
+        let _ = app.update(Message::CustomLow("800".into()));
+        let _ = app.update(Message::CustomHigh("700".into()));
+        let _ = app.update(Message::ApplyCustom);
+        assert!(app.custom_dialog.as_ref().unwrap().error.is_some());
+        assert!(!path.exists());
+        let _ = app.update(Message::CustomHigh("2700".into()));
+        let _ = app.update(Message::ApplyCustom);
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!(
+            saved.rx_bandpass,
+            RxFilter::Custom(CustomFilter {
+                low_hz: 800,
+                high_hz: 2700,
+                sharp: false,
+            })
+        );
+        let _ = app.update(Message::Speed(Choice::new(Speed::Afsk300, "300")));
+        assert_eq!(
+            app.settings.rx_bandpass,
+            RxFilter::Custom(ax25sound::config::CustomFilters::default().get(Speed::Afsk300))
+        );
+        let _ = app.update(Message::Speed(Choice::new(Speed::Afsk1200, "1200")));
+        assert_eq!(app.settings.rx_bandpass, saved.rx_bandpass);
+    }
+
+    #[test]
+    fn custom_filter_above_running_nyquist_is_not_applied() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut app = App::new(path.clone(), 8002, true, false);
+        {
+            let mut monitor = app.monitor.lock().unwrap();
+            monitor.running = true;
+            monitor.input_rate = Some(8_000);
+        }
+        let _ = app.update(Message::Tick);
+        let _ = app.update(Message::EditCustom);
+        let _ = app.update(Message::CustomHigh("4000".into()));
+        let _ = app.update(Message::ApplyCustom);
+        assert!(
+            app.custom_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("half")
+        );
+        assert_eq!(app.settings.rx_bandpass, RxFilter::Off);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn custom_dialog_renders_over_main_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new(directory.path().join("settings.json"), 8002, true, false);
+        let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            iced::Font::default(),
+            TEXT_SIZE.into(),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let render = |app: &App, renderer: &mut iced::Renderer| {
+            let size = iced::Size::new(993, 634);
+            let viewport = Rectangle::with_size(iced::Size::new(993.0, 634.0));
+            let mut view = app.view();
+            let mut tree = Tree::new(view.as_widget());
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                renderer,
+                &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+            );
+            renderer.reset(viewport);
+            view.as_widget().draw(
+                &tree,
+                renderer,
+                &Theme::Dark,
+                &renderer::Style::default(),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            renderer.screenshot(size, 1.0, Color::BLACK)
+        };
+        let before = render(&app, &mut renderer);
+        let _ = app.update(Message::EditCustom);
+        let after = render(&app, &mut renderer);
+        assert!(
+            before
+                .iter()
+                .zip(after.iter())
+                .filter(|(a, b)| a != b)
+                .count()
+                > 10_000
+        );
+    }
+
+    #[test]
+    fn automatic_start_refuses_missing_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.json");
+        let app = App::new(path.clone(), 8002, true, true);
+        assert!(app.engine.is_none());
+        assert!(app.error.as_deref().unwrap().contains("configure and save"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    #[ignore = "requires AX25_TEST_INPUT and AX25_TEST_OUTPUT virtual audio devices"]
+    fn automatic_start_opens_saved_test_setup() {
+        let input = std::env::var("AX25_TEST_INPUT").expect("virtual input device");
+        let output = std::env::var("AX25_TEST_OUTPUT").expect("virtual output device");
+        assert!(input.starts_with("CABLE-") && output.starts_with("CABLE-"));
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let settings = Settings {
+            input_device: Some(input),
+            output_device: Some(output),
+            serial_port: None,
+            ..Settings::default()
+        };
+        settings.save(&path).unwrap();
+        let mut app = App::new(path, port, true, true);
+        assert!(app.state.running, "startup error: {:?}", app.error);
+        std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        app.stop();
+    }
+
+    #[test]
+    fn test_instance_requires_explicit_audio_and_disables_serial_ptt() {
+        let mut settings = Settings::default();
+        assert!(validate_test_settings(&settings).is_err());
+        settings.input_device = Some("input".into());
+        assert!(validate_test_settings(&settings).is_err());
+        settings.output_device = Some("output".into());
+        assert!(validate_test_settings(&settings).is_ok());
+        settings.serial_port = Some("COM1".into());
+        assert!(validate_test_settings(&settings).is_err());
+        settings.serial_port = None;
+        settings.receive_only = true;
+        settings.output_device = None;
+        assert!(validate_test_settings(&settings).is_ok());
+    }
 
     #[test]
     fn input_level_colors_highlight_target_range() {

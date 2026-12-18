@@ -411,7 +411,7 @@ impl ToneDetector {
         if !offset_hz.is_finite() || !(-100.0..=100.0).contains(&offset_hz) {
             bail!("AFSK tone offset must be finite and between -100 and 100 Hz");
         }
-        if self.speed != Speed::Hf300 && offset_hz != 0.0 {
+        if self.speed != Speed::Afsk300 && offset_hz != 0.0 {
             bail!("Automatic tone offset is only supported at 300 baud");
         }
         let (mark, space) = self.speed.tones();
@@ -508,17 +508,23 @@ struct RxBandpass {
 impl RxBandpass {
     fn new(speed: Speed, rate: u32, filter: RxFilter) -> Self {
         let (low, high) = match (speed, filter) {
-            (Speed::Vhf1200, RxFilter::Sharp) => (900.0, 2500.0),
-            (Speed::Hf300, RxFilter::Sharp) => (1300.0, 2100.0),
-            (Speed::Vhf1200, _) => (500.0, 3000.0),
-            (Speed::Hf300, _) => (1200.0, 2200.0),
+            (Speed::Afsk1200, RxFilter::Sharp) => (900.0, 2500.0),
+            (Speed::Afsk300, RxFilter::Sharp) => (1300.0, 2100.0),
+            (Speed::Afsk600, RxFilter::Sharp) => (1300.0, 2100.0),
+            (Speed::Afsk2400, RxFilter::Sharp) => (200.0, 5200.0),
+            (_, RxFilter::Custom(custom)) => (f64::from(custom.low_hz), f64::from(custom.high_hz)),
+            (Speed::Afsk1200, _) => (500.0, 3000.0),
+            (Speed::Afsk300, _) => (1200.0, 2200.0),
+            (Speed::Afsk600, _) => (1200.0, 2200.0),
+            (Speed::Afsk2400, _) => (150.0, 6000.0),
         };
         Self {
             high_pass: Biquad::new(low, rate, true),
             low_pass: Biquad::new(high, rate, false),
             extra_high_pass: Biquad::new(low, rate, true),
             extra_low_pass: Biquad::new(high, rate, false),
-            sharp: filter == RxFilter::Sharp,
+            sharp: filter == RxFilter::Sharp
+                || matches!(filter, RxFilter::Custom(custom) if custom.sharp),
         }
     }
 
@@ -748,4 +754,108 @@ fn tone_steps(mark: f64, space: f64, sample_rate: u32) -> [(f64, f64); 2] {
         (angle.cos(), angle.sin())
     };
     [step(mark), step(space)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dcd::DcdDetector;
+    use crate::kiss::{self, Command, Parser};
+
+    #[test]
+    fn custom_filter_changes_response_and_survives_decoder_reset() {
+        let filter = RxFilter::Custom(crate::config::CustomFilter {
+            low_hz: 600,
+            high_hz: 2800,
+            sharp: true,
+        });
+        let mut demod = Demodulator::new(Speed::Afsk1200, 48_000);
+        demod.set_rx_filter(filter);
+        let gain_at_100 = rx_filter_response(filter, Speed::Afsk1200, 48_000, 100.0);
+        let gain_at_1700 = rx_filter_response(filter, Speed::Afsk1200, 48_000, 1700.0);
+        assert!(gain_at_100 < -50.0);
+        assert!(gain_at_1700 > -3.0);
+        demod.reset(Speed::Afsk1200, 48_000);
+        assert_eq!(demod.rx_filter, filter);
+        let frame = b"\x82\xa0\xa4\xa6\x40\x40\x60\x9c\x60\x86\x82\x98\x98\x61\x03\xf0custom";
+        let decoded = modulate(frame, Speed::Afsk1200, 48_000, 300, 100, 0.35)
+            .into_iter()
+            .find_map(|sample| demod.push(sample));
+        assert_eq!(decoded.as_deref(), Some(frame.as_slice()));
+    }
+
+    #[test]
+    fn afsk_round_trips_kiss_frames_through_each_filter() {
+        let frame = b"\x82\xa0\xa4\xa6\x40\x40\x60\x9c\x60\x86\x82\x98\x98\x61\x03\xf0\xc0\xdb";
+        let kiss_frame = kiss::encode(frame);
+        let mut parser = Parser::default();
+        let command = kiss_frame
+            .into_iter()
+            .filter_map(|byte| parser.push(byte))
+            .next()
+            .expect("KISS frame")
+            .expect("valid KISS command");
+        let Command::Data(data) = command else {
+            panic!("expected KISS data");
+        };
+        for speed in [Speed::Afsk600, Speed::Afsk1200, Speed::Afsk2400] {
+            for sample_rate in [
+                8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 96_000,
+            ] {
+                if speed == Speed::Afsk2400 && sample_rate < 22_050 {
+                    continue;
+                }
+                for filter in [RxFilter::Off, RxFilter::Bandpass, RxFilter::Sharp] {
+                    let samples = modulate(&data, speed, sample_rate, 300, 100, 0.35);
+                    let mut demod = Demodulator::new(speed, sample_rate);
+                    demod.set_rx_filter(filter);
+                    let decoded = samples.into_iter().find_map(|sample| demod.push(sample));
+                    assert_eq!(
+                        decoded.as_deref(),
+                        Some(frame.as_slice()),
+                        "{speed:?}, sample rate {sample_rate}, filter {filter:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn afsk_reports_packet_activity_and_decodes_il2p() {
+        let frame = b"\x82\xa0\xa4\xa6\x40\x40\x60\x9c\x60\x86\x82\x98\x98\x61\x03\xf0packet";
+        for speed in [Speed::Afsk600, Speed::Afsk1200, Speed::Afsk2400] {
+            let settings = Settings {
+                speed,
+                tx_format: TxFormat::Il2pCrc,
+                ..Settings::default()
+            };
+            for sample_rate in [8_000, 16_000, 22_050, 32_000, 44_100, 48_000] {
+                if speed == Speed::Afsk2400 && sample_rate < 22_050 {
+                    continue;
+                }
+                let samples =
+                    modulate_packet(frame, &settings, sample_rate).expect("IL2P encoding");
+                let mut dcd = DcdDetector::new(speed, sample_rate);
+                let mut demod = Demodulator::new(speed, sample_rate);
+                let mut quality = 0.0_f32;
+                let mut decoded = None;
+                for sample in samples {
+                    quality = quality.max(dcd.push(sample));
+                    if let Some(frame) = demod.push(sample) {
+                        decoded = Some(frame);
+                    }
+                }
+                assert!(
+                    quality >= 30.0,
+                    "{speed:?}, sample rate {sample_rate}: DCD {quality}"
+                );
+                assert_eq!(
+                    decoded.as_deref(),
+                    Some(frame.as_slice()),
+                    "{speed:?}, sample rate {sample_rate}"
+                );
+                assert_eq!(demod.last_format, TxFormat::Il2pCrc);
+            }
+        }
+    }
 }

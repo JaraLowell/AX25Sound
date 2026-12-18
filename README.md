@@ -24,6 +24,28 @@ waterfall display. This is an original implementation.
 - Receive-only mode for WebSDR/virtual-cable testing, with no output stream or
   serial PTT opened.
 
+### Experimental AFSK test instance
+
+The 600 and 2400 bps AFSK modes are experimental. Both exchanged AX.25
+packets in each direction with UZ7HO SoundModem over virtual audio cables;
+further testing under real radio conditions is needed. They are available
+only in a separate test instance, which uses KISS TCP `127.0.0.1:8002` and its own
+`test-settings.json`; the normal instance remains on port 8001 and keeps its
+own settings. To avoid replacing a running debug executable, build it in a
+separate target directory:
+
+```powershell
+cargo run --target-dir target\experimental -j 1 -- --test-instance
+```
+
+For a second test instance, use `--test-instance 8003` instead. Each test
+port has its own settings file. Port 8001 is reserved for the normal instance.
+Select explicit isolated virtual audio devices before starting. The test
+instance rejects serial PTT. Configure the peer modem on a different KISS
+port and use two virtual cables for bidirectional testing. The 2400 bps mode
+requires input and output sample rates of at least 22050 Hz. The existing
+filter presets and custom receive filter are available.
+
 **The goal is AX.25 radio packet reception**
 There is no 2400/4800 PSK or 9600 G3RUH mode. The focus is 300-baud HF AFSK
 (including LSB operation) and 1200-baud FM packet on bands such as 10 m and 2 m.
@@ -67,6 +89,15 @@ macOS do not open a separate terminal when launched from a desktop environment.
 To build a standalone executable, use `cargo build --release`; `AX25Sound.exe`
 on Windows or `AX25Sound` on Linux and macOS is in Cargo's `target` release
 directory. No Python or browser runtime is needed.
+
+To start the modem automatically with previously saved settings, launch
+`AX25Sound.exe -startmodem` (or `cargo run -- -startmodem` for a debug build).
+Configure and save the settings first; a missing or invalid settings file
+prevents automatic start. The flag also works with `--test-instance [port]`.
+Without the flag the modem starts stopped, regardless of its previous state.
+Once started, a connected KISS client can transmit using the configured audio
+and PTT/VOX setup. For an unattended restart, add the flag to your normal
+Windows startup shortcut or scheduled task.
 
 Pushing a tag such as `v0.1.0` or `0.1.0` runs the release workflow and attaches ZIPs for
 Windows x64, Linux x64, and macOS Intel and Apple Silicon to a GitHub Release.
@@ -149,6 +180,13 @@ is retained as Band-pass. The filter affects the decoder and waterfall:
 | Off | - | - | Bypass |
 | Band-pass | 500-3000 Hz | 1200-2200 Hz | Second-order Butterworth high-pass and low-pass |
 | Sharper band-pass | 900-2500 Hz | 1300-2100 Hz | Two cascaded second-order stages at each cutoff |
+| Custom band-pass | User-defined | User-defined | Adjustable cutoffs and optional sharper stages |
+
+Use **Custom...** to edit the low and high cutoffs in Hz, then **Apply** to
+save and select the filter. Custom settings are saved separately for each
+modem mode, not for individual radios or audio devices. The high cutoff must
+be below half the input sample rate. Filter changes can be made while receiving.
+The existing presets are unchanged.
 
 Cutoffs describe the individual stages, not brick-wall edges. The 300-baud
 range allows the supported +/-100 Hz tone offset. Sharper filtering adds

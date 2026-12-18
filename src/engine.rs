@@ -169,6 +169,7 @@ pub struct Monitor {
     pub input_db: f32,
     pub input_peak_db: f32,
     pub input_level: Option<u32>,
+    pub input_rate: Option<u32>,
     pub dcd_threshold: u8,
     pub dcd_valid: bool,
     pub rx_bandpass: RxFilter,
@@ -219,6 +220,7 @@ impl Default for Monitor {
             input_db: -100.0,
             input_peak_db: -100.0,
             input_level: None,
+            input_rate: None,
             dcd_threshold: Settings::default().dcd_threshold,
             dcd_valid: false,
             rx_bandpass: RxFilter::Off,
@@ -372,9 +374,11 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(settings: Settings, monitor: SharedMonitor) -> Result<Self> {
+    pub fn start(settings: Settings, monitor: SharedMonitor, kiss_port: u16) -> Result<Self> {
         settings.validate()?;
-        let server = Server::bind().context("Cannot listen on KISS TCP 127.0.0.1:8001")?;
+        let address = format!("127.0.0.1:{kiss_port}");
+        let server = Server::bind_address(&address)
+            .with_context(|| format!("Cannot listen on KISS TCP {address}"))?;
         let audio = Audio::open(&settings)?;
         let ptt = Ptt::open(&settings)?;
         let mut demod = Demodulator::new(settings.speed, audio.input_rate);
@@ -410,6 +414,7 @@ impl Engine {
             let mut state = monitor.lock().expect("monitor poisoned");
             state.running = true;
             state.input_level = None;
+            state.input_rate = Some(audio.input_rate);
             state.dcd_threshold = worker.settings.dcd_threshold;
             state.dcd_valid = false;
             state.rx_bandpass = worker.settings.rx_bandpass;
@@ -422,12 +427,13 @@ impl Engine {
                 worker.settings.dcd_threshold,
             ));
             state.message(format!(
-                "Started {}. Audio RX {} Hz / {} ch, TX {} Hz / {} ch. KISS 127.0.0.1:8001",
+                "Started {}. Audio RX {} Hz / {} ch, TX {} Hz / {} ch. KISS {}",
                 worker.settings.speed.label(),
                 audio.input_rate,
                 audio.input_channels,
                 audio.output_rate,
                 audio.output_channels,
+                address,
             ));
             if let cpal::BufferSize::Fixed(frames) = audio.input_buffer_size {
                 state.message(format!(
@@ -866,7 +872,7 @@ impl Spectrum {
             };
         }
         self.has_average_power = true;
-        if speed == Speed::Hf300 {
+        if speed == Speed::Afsk300 {
             if let Some(offset) = estimate_afsk_offset(&self.average_power, self.sample_rate) {
                 self.tone_offset_hz = if self.has_tone_offset {
                     (self.tone_offset_hz + offset) * 0.5
@@ -1065,7 +1071,7 @@ mod tests {
         for i in 0..spectrum.samples.len() {
             spectrum.push((std::f32::consts::TAU * hz * i as f32 / sample_rate as f32).sin());
         }
-        spectrum.calculate(Speed::Vhf1200).0
+        spectrum.calculate(Speed::Afsk1200).0
     }
 
     #[test]

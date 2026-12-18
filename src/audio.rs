@@ -117,6 +117,7 @@ impl Audio {
         if !(8000..=192_000).contains(&input_rate) || !(8000..=192_000).contains(&output_rate) {
             bail!("Audio sample rates must be between 8000 and 192000 Hz");
         }
+        settings.validate_audio_rates(input_rate, output_rate)?;
         if settings.input_channel >= usize::from(input_config.channels()) {
             bail!("Selected input channel is unavailable on this device");
         }
