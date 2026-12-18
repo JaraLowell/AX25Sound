@@ -14,6 +14,12 @@ waterfall display. This is an original implementation.
 - Selectable **IL2P+CRC** transmit and automatic AX.25/IL2P+CRC receive.
 - Five parallel tone-energy slicers to handle mark/space imbalance, with
   independent clock recovery and duplicate suppression.
+- AFSK 1200 additionally uses first- and second-difference emphasized receive
+  paths with different tone windows and slower timing trackers, plus a
+  decimated FIR receive branch with a 1000-2400 Hz internal bandpass. All paths
+  share the selected RX filter, validate frames normally, and suppress duplicate
+  receptions. These additional paths run only in AFSK 1200, in the existing
+  receive thread.
 - Bidirectional **KISS TCP at `127.0.0.1:8001`, KISS port 0**.
 - Native UI with input/output device selection, audio-channel selection, serial
   RTS/DTR PTT, polarity, TX level, and a live 0-5.5 kHz waterfall with tone markers.
@@ -23,6 +29,12 @@ waterfall display. This is an original implementation.
 - Settings saved automatically after edits and recalled on restart.
 - Receive-only mode for WebSDR/virtual-cable testing, with no output stream or
   serial PTT opened.
+- **Listen** beside **Modem settings** monitors the selected input channel on
+  the system default playback device, independently of modem start/stop and
+  the TX output. It plays unfiltered audio and is off on launch. Click
+  **Stop listening** to stop; changing input device/channel also stops it.
+  Select the desired system default before enabling Listen. Check routing to
+  avoid acoustic feedback or sending monitored audio to a radio's VOX input.
 
 ### Experimental AFSK test instance
 

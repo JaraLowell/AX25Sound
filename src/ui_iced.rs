@@ -144,6 +144,7 @@ enum Message {
     Tick,
     Close(window::Id),
     ToggleModem,
+    ToggleListen,
     RefreshDevices,
     UseDefaults,
     Input(Choice<Option<String>>),
@@ -189,6 +190,7 @@ struct App {
     monitor: SharedMonitor,
     state: Monitor,
     engine: Option<Engine>,
+    listen: Option<audio::Listen>,
     waterfall: Waterfall,
     waterfall_floor: f32,
     error: Option<String>,
@@ -217,6 +219,7 @@ impl App {
             monitor,
             state: Monitor::default(),
             engine: None,
+            listen: None,
             waterfall: Waterfall::new(),
             waterfall_floor: -65.0,
             error,
@@ -369,6 +372,10 @@ impl App {
         let before = self.settings.clone();
         match message {
             Message::Tick => {
+                if let Some(error) = self.listen.as_ref().and_then(audio::Listen::error) {
+                    self.listen = None;
+                    self.report(anyhow::anyhow!(error));
+                }
                 let state = self.monitor.lock().expect("monitor poisoned").clone();
                 if !state.running && self.engine.is_some() {
                     self.stop();
@@ -384,6 +391,7 @@ impl App {
                 }
             }
             Message::Close(id) => {
+                self.listen = None;
                 self.stop();
                 if !self.numbers_valid()
                     || (!self.load_failed && self.dirty_since.is_some() && !self.save())
@@ -399,6 +407,29 @@ impl App {
                     self.start()
                 }
             }
+            Message::ToggleListen => {
+                if self.listen.take().is_some() {
+                    self.monitor
+                        .lock()
+                        .expect("monitor poisoned")
+                        .message("Listen stopped.");
+                } else {
+                    match audio::Listen::open(&self.settings) {
+                        Ok(listen) => {
+                            self.monitor
+                                .lock()
+                                .expect("monitor poisoned")
+                                .message(format!(
+                                    "Listen: selected input channel -> {} (default playback).",
+                                    listen.output_name
+                                ));
+                            self.listen = Some(listen);
+                            self.error = None;
+                        }
+                        Err(error) => self.report(error.context("Cannot start Listen")),
+                    }
+                }
+            }
             Message::RefreshDevices => self.refresh_devices(),
             Message::UseDefaults => {
                 self.load_failed = false;
@@ -406,6 +437,7 @@ impl App {
                 self.save();
             }
             Message::Input(choice) if !self.state.running => {
+                self.listen = None;
                 self.settings.input_device = choice.value
             }
             Message::Output(choice) if !self.state.running && !self.settings.receive_only => {
@@ -453,6 +485,9 @@ impl App {
             Message::Number(field, value)
                 if matches!(field, Number::Dcd) || !self.state.running =>
             {
+                if matches!(field, Number::InputChannel) {
+                    self.listen = None;
+                }
                 self.set_number(field, value)
             }
             Message::Filter(choice) if choice.value != self.settings.rx_bandpass => {
@@ -715,12 +750,18 @@ impl App {
             controls.wrap(),
             devices.wrap(),
             serial.wrap(),
-            compact_button(if self.expanded {
+            row![compact_button(if self.expanded {
                 "- Modem settings"
             } else {
                 "+ Modem settings"
             })
-            .on_press(Message::SettingsExpanded)
+            .on_press(Message::SettingsExpanded),
+            tooltip(
+                compact_button(if self.listen.is_some() { "Stop listening" } else { "Listen" })
+                    .on_press(Message::ToggleListen),
+                "Play the selected input channel on the default playback device. Check routing to avoid feedback or radio VOX.",
+                tooltip::Position::Bottom,
+            )].spacing(5)
         ]
         .spacing(4);
         if self.expanded {

@@ -365,6 +365,8 @@ pub struct Demodulator {
     rx_bandpass: RxBandpass,
     rx_filter: RxFilter,
     slicers: Vec<Slicer>,
+    diversity: Option<AfskDiversity>,
+    fir_receiver: Option<FirReceiver>,
     sample_index: u64,
     dedup_samples: u64,
     last_frame: Vec<u8>,
@@ -394,13 +396,17 @@ pub(crate) struct ToneDetector {
 
 impl ToneDetector {
     pub fn new(speed: Speed, sample_rate: u32) -> Self {
+        Self::with_window(speed, sample_rate, (sample_rate / speed.baud()) as usize)
+    }
+
+    fn with_window(speed: Speed, sample_rate: u32, window: usize) -> Self {
         let (mark, space) = speed.tones();
         Self {
             speed,
             sample_rate,
             oscillators: [(1.0, 0.0); 2],
             steps: tone_steps(mark, space, sample_rate),
-            history: vec![[0.0; 5]; (sample_rate / speed.baud()) as usize],
+            history: vec![[0.0; 5]; window],
             sum: [0.0; 5],
             cursor: 0,
             dc: 0.0,
@@ -463,9 +469,18 @@ struct Biquad {
 
 impl Biquad {
     fn new(cutoff: f64, sample_rate: u32, high_pass: bool) -> Self {
+        Self::with_q(
+            cutoff,
+            sample_rate,
+            high_pass,
+            std::f64::consts::FRAC_1_SQRT_2,
+        )
+    }
+
+    fn with_q(cutoff: f64, sample_rate: u32, high_pass: bool, q: f64) -> Self {
         let omega = TAU * cutoff / f64::from(sample_rate);
         let cosine = omega.cos();
-        let alpha = omega.sin() / std::f64::consts::SQRT_2;
+        let alpha = omega.sin() / (2.0 * q);
         let a0 = 1.0 + alpha;
         let b = if high_pass {
             [(1.0 + cosine) / 2.0, -(1.0 + cosine), (1.0 + cosine) / 2.0]
@@ -577,6 +592,185 @@ struct Slicer {
     previous_symbol: bool,
     hdlc: HdlcDecoder,
     il2p: il2p::Receiver,
+    clock_gain: f64,
+}
+
+struct AfskDiversity {
+    tones: ToneDetector,
+    previous_sample: f64,
+    previous_difference: f64,
+    slicers: [Slicer; 4],
+    short_tones: ToneDetector,
+    short_slicer: Slicer,
+}
+
+impl AfskDiversity {
+    fn new(sample_rate: u32) -> Self {
+        // A longer, emphasized tone window provides independent decisions in noise.
+        let window =
+            (u64::from(sample_rate) * 11 / (u64::from(Speed::Afsk1200.baud()) * 8)) as usize;
+        Self {
+            tones: ToneDetector::with_window(Speed::Afsk1200, sample_rate, window),
+            previous_sample: 0.0,
+            previous_difference: 0.0,
+            slicers: [
+                Slicer::new(1.0),
+                Slicer::new(1.4),
+                Slicer::new(2.0),
+                Slicer {
+                    clock_gain: 0.07,
+                    ..Slicer::new(2.0)
+                },
+            ],
+            short_tones: ToneDetector::new(Speed::Afsk1200, sample_rate),
+            short_slicer: Slicer {
+                clock_gain: 0.07,
+                ..Slicer::new(1.0)
+            },
+        }
+    }
+
+    fn push(&mut self, sample: f64, clock_step: f64) -> Option<Reception> {
+        let emphasized = sample - self.previous_sample;
+        self.previous_sample = sample;
+        let second_difference = emphasized - self.previous_difference;
+        self.previous_difference = emphasized;
+        let energy = self.tones.push(emphasized);
+        let mut candidate = None;
+        for slicer in &mut self.slicers {
+            if let Some(frame) = slicer.push(energy.mark, energy.space, clock_step)
+                && candidate
+                    .as_ref()
+                    .is_none_or(|previous: &Reception| previous.repaired && !frame.repaired)
+            {
+                candidate = Some(frame);
+            }
+        }
+        let energy = self.short_tones.push(second_difference);
+        if let Some(frame) = self
+            .short_slicer
+            .push(energy.mark, energy.space, clock_step)
+            && candidate
+                .as_ref()
+                .is_none_or(|previous| previous.repaired && !frame.repaired)
+        {
+            candidate = Some(frame);
+        }
+        candidate
+    }
+}
+
+struct FirReceiver {
+    anti_alias: [Biquad; 2],
+    decimation: u32,
+    pending: u32,
+    coefficients: Vec<f64>,
+    history: Vec<f64>,
+    cursor: usize,
+    tones: [ToneDetector; 2],
+    previous: [f64; 2],
+    slicers: [Slicer; 2],
+    clock_step: f64,
+}
+
+impl FirReceiver {
+    fn new(sample_rate: u32) -> Self {
+        let mut decimation = (sample_rate / 11025).max(1);
+        while !sample_rate.is_multiple_of(decimation) {
+            decimation -= 1;
+        }
+        let rate = sample_rate / decimation;
+        let taps = (u64::from(rate) * 256 / 11025) as usize;
+        let center = (taps - 1) as f64 / 2.0;
+        let mut coefficients: Vec<_> = (0..taps)
+            .map(|i| {
+                let offset = i as f64 - center;
+                let low_pass = |hz: f64| {
+                    if offset == 0.0 {
+                        2.0 * hz / f64::from(rate)
+                    } else {
+                        (TAU * hz * offset / f64::from(rate)).sin()
+                            / (std::f64::consts::PI * offset)
+                    }
+                };
+                let window = 0.54 - 0.46 * (TAU * i as f64 / (taps - 1) as f64).cos();
+                (low_pass(2400.0) - low_pass(1000.0)) * window
+            })
+            .collect();
+        let gain: f64 = coefficients
+            .iter()
+            .enumerate()
+            .map(|(i, value)| value * (TAU * 1700.0 * (i as f64 - center) / f64::from(rate)).cos())
+            .sum();
+        for value in &mut coefficients {
+            *value /= gain;
+        }
+        Self {
+            anti_alias: [
+                Biquad::with_q(3000.0, sample_rate, false, 0.541196100146197),
+                Biquad::with_q(3000.0, sample_rate, false, 1.306562964876377),
+            ],
+            decimation,
+            pending: decimation - 1,
+            coefficients,
+            history: vec![0.0; taps],
+            cursor: 0,
+            tones: std::array::from_fn(|_| {
+                ToneDetector::with_window(
+                    Speed::Afsk1200,
+                    rate,
+                    (u64::from(rate) * 11 / 9600) as usize,
+                )
+            }),
+            previous: [0.0; 2],
+            slicers: [
+                Slicer::new(1.4),
+                Slicer {
+                    clock_gain: 0.12,
+                    ..Slicer::new(2.0)
+                },
+            ],
+            clock_step: 1200.0 / f64::from(rate),
+        }
+    }
+
+    fn push(&mut self, sample: f64) -> Option<Reception> {
+        let sample = self.anti_alias[0].push(sample);
+        let sample = self.anti_alias[1].push(sample);
+        self.pending += 1;
+        if self.pending != self.decimation {
+            return None;
+        }
+        self.pending = 0;
+        self.history[self.cursor] = sample;
+        self.cursor = (self.cursor + 1) % self.history.len();
+        let filtered: f64 = self.history[self.cursor..]
+            .iter()
+            .chain(&self.history[..self.cursor])
+            .zip(&self.coefficients)
+            .map(|(sample, coefficient)| sample * coefficient)
+            .sum();
+        let difference = filtered - self.previous[0];
+        let emphasized = difference - self.previous[1];
+        self.previous = [filtered, difference];
+        let mut candidate = None;
+        for ((tones, slicer), sample) in self
+            .tones
+            .iter_mut()
+            .zip(&mut self.slicers)
+            .zip([difference, emphasized])
+        {
+            let energy = tones.push(sample);
+            if let Some(frame) = slicer.push(energy.mark, energy.space, self.clock_step)
+                && candidate
+                    .as_ref()
+                    .is_none_or(|previous: &Reception| previous.repaired && !frame.repaired)
+            {
+                candidate = Some(frame);
+            }
+        }
+        candidate
+    }
 }
 
 struct Reception {
@@ -596,6 +790,7 @@ impl Slicer {
             previous_symbol: true,
             hdlc: HdlcDecoder::default(),
             il2p: il2p::Receiver::default(),
+            clock_gain: 0.25,
         }
     }
 
@@ -603,7 +798,7 @@ impl Slicer {
         let tone = mark >= space * self.bias;
         if tone != self.tone {
             // The trailing symbol window delays tone transitions by half a symbol.
-            self.phase += (0.5 - self.phase) * 0.25;
+            self.phase += (0.5 - self.phase) * self.clock_gain;
             self.tone = tone;
         }
         self.phase += clock_step;
@@ -636,6 +831,10 @@ impl Slicer {
 
 impl Demodulator {
     pub fn new(speed: Speed, sample_rate: u32) -> Self {
+        let fir_receiver = (speed == Speed::Afsk1200).then(|| FirReceiver::new(sample_rate));
+        let fir_delay = fir_receiver.as_ref().map_or(0, |receiver| {
+            receiver.coefficients.len() as u64 * u64::from(receiver.decimation) / 2
+        });
         Self {
             speed,
             sample_rate,
@@ -647,8 +846,11 @@ impl Demodulator {
                 .into_iter()
                 .map(Slicer::new)
                 .collect(),
+            diversity: (speed == Speed::Afsk1200).then(|| AfskDiversity::new(sample_rate)),
+            fir_receiver,
             sample_index: 0,
-            dedup_samples: u64::from(sample_rate) * 4 / u64::from(speed.baud()),
+            // The FIR branch reports the same packet about 12 ms after the direct paths.
+            dedup_samples: u64::from(sample_rate) * 4 / u64::from(speed.baud()) + fir_delay,
             last_frame: Vec::new(),
             last_frame_at: 0,
             stats: DecodeStats::default(),
@@ -661,6 +863,17 @@ impl Demodulator {
     pub fn set_bit_repair(&mut self, enabled: bool) {
         for slicer in &mut self.slicers {
             slicer.hdlc.repair_enabled = enabled;
+        }
+        if let Some(diversity) = &mut self.diversity {
+            diversity.short_slicer.hdlc.repair_enabled = enabled;
+            for slicer in &mut diversity.slicers {
+                slicer.hdlc.repair_enabled = enabled;
+            }
+        }
+        if let Some(receiver) = &mut self.fir_receiver {
+            for slicer in &mut receiver.slicers {
+                slicer.hdlc.repair_enabled = enabled;
+            }
         }
     }
 
@@ -726,6 +939,22 @@ impl Demodulator {
                 candidate = Some(frame);
             }
         }
+        if let Some(diversity) = &mut self.diversity
+            && let Some(frame) = diversity.push(sample, self.clock_step)
+            && candidate
+                .as_ref()
+                .is_none_or(|previous| previous.repaired && !frame.repaired)
+        {
+            candidate = Some(frame);
+        }
+        if let Some(receiver) = &mut self.fir_receiver
+            && let Some(frame) = receiver.push(sample)
+            && candidate
+                .as_ref()
+                .is_none_or(|previous| previous.repaired && !frame.repaired)
+        {
+            candidate = Some(frame);
+        }
         self.stats.bad_fcs += self.slicers[0].hdlc.bad_fcs - old_bad_fcs;
         self.stats.rejected_il2p += self.slicers[0].il2p.rejected - old_rejected;
         if let Some(frame) = candidate {
@@ -761,6 +990,208 @@ mod tests {
     use super::*;
     use crate::dcd::DcdDetector;
     use crate::kiss::{self, Command, Parser};
+
+    fn frame_from_hex(hex: &str) -> Vec<u8> {
+        let frame: Vec<u8> = hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        assert_eq!(frame.len() * 2, hex.len());
+        frame
+    }
+
+    fn wav_samples(path: &str) -> (u32, Vec<f32>) {
+        let wav = std::fs::read(path).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let mut offset = 12;
+        let mut data = &[][..];
+        let (mut channels, mut sample_rate) = (0_u16, 0_u32);
+        while offset + 8 <= wav.len() {
+            let size = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            let start = offset + 8;
+            match &wav[offset..offset + 4] {
+                b"fmt " => {
+                    assert_eq!(
+                        u16::from_le_bytes(wav[start..start + 2].try_into().unwrap()),
+                        1
+                    );
+                    channels = u16::from_le_bytes(wav[start + 2..start + 4].try_into().unwrap());
+                    sample_rate = u32::from_le_bytes(wav[start + 4..start + 8].try_into().unwrap());
+                    assert_eq!(
+                        u16::from_le_bytes(wav[start + 14..start + 16].try_into().unwrap()),
+                        16
+                    );
+                }
+                b"data" => data = &wav[start..start + size],
+                _ => {}
+            }
+            offset = start + size + (size & 1);
+        }
+        assert!(channels > 0 && sample_rate > 0 && !data.is_empty());
+        let samples = data
+            .chunks_exact(usize::from(channels) * 2)
+            .map(|frame| f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0)
+            .collect();
+        (sample_rate, samples)
+    }
+
+    #[test]
+    #[ignore = "requires AX25_ONE2GO_WAV pointing to One2Go.wav"]
+    fn afsk_1200_one2go_recording() {
+        let (rate, samples) = wav_samples(&std::env::var("AX25_ONE2GO_WAV").unwrap());
+        let expected = [
+            frame_from_hex("a89e82989840e09c986282a6406103f0"),
+            b"-= NL1AS - MultiBand Packet - JO32KX Stadskanaal NLD - GPNG =-\r\n\
+-= DigiPeater ON (CB-LoRa-PMR) = iNET OFF (Internet-Link) =-"
+                .to_vec(),
+        ]
+        .concat();
+        assert_eq!(expected.len() - 16, 124);
+        for filter in [RxFilter::Off, RxFilter::Bandpass, RxFilter::Sharp] {
+            for repair in [false, true] {
+                let mut demod = Demodulator::new(Speed::Afsk1200, rate);
+                demod.set_rx_filter(filter);
+                demod.set_bit_repair(repair);
+                let frames: Vec<_> = samples
+                    .iter()
+                    .filter_map(|&sample| {
+                        demod.push(sample).map(|frame| (frame, demod.last_repaired))
+                    })
+                    .collect();
+                let wanted = if repair {
+                    vec![(expected.clone(), true)]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(frames, wanted, "{filter:?}, repair={repair}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires AX25_TEST_WAV and AX25_TEST_FRAME_HEX"]
+    fn afsk_1200_recording() {
+        let (sample_rate, samples) = wav_samples(&std::env::var("AX25_TEST_WAV").unwrap());
+        let expected = frame_from_hex(&std::env::var("AX25_TEST_FRAME_HEX").unwrap());
+        for filter in [RxFilter::Off, RxFilter::Bandpass, RxFilter::Sharp] {
+            let mut demod = Demodulator::new(Speed::Afsk1200, sample_rate);
+            demod.set_rx_filter(filter);
+            let frames: Vec<_> = samples.iter().filter_map(|&x| demod.push(x)).collect();
+            assert_eq!(
+                frames.as_slice(),
+                std::slice::from_ref(&expected),
+                "{filter:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires AX25_CHALLENGE_WAV pointing to 6Chalange.wav"]
+    fn afsk_1200_challenge_recording() {
+        let (rate, samples) = wav_samples(&std::env::var("AX25_CHALLENGE_WAV").unwrap());
+        let expected: Vec<_> = [
+            "989ea4824040e0848a8aa44040609c986282a640e103f054657374204c6f5261204c696c6c74476f2054332056312e362e3120284a4f33324b5829",
+            "86a240404040e09c986482a640609c986282a640e103f02a2044494749204e4c3241532053746164736b616e61616c204a4f33334c41202a",
+            "a2a4ac404040e09c9862ae9c846113f03c2d2a2d3e204e4c31574e42202a205379736f702057696d203c20517468204e69657577204275696e656e203e204a4f33324c58202a20536f667477617265204e706720322e3130203c2d2a2d3e0d",
+        ].into_iter().map(frame_from_hex).collect();
+        for repair in [false, true] {
+            let mut demod = Demodulator::new(Speed::Afsk1200, rate);
+            demod.set_rx_filter(RxFilter::Sharp);
+            demod.set_bit_repair(repair);
+            let frames: Vec<_> = samples
+                .iter()
+                .filter_map(|&sample| demod.push(sample).map(|frame| (frame, demod.last_repaired)))
+                .collect();
+            let wanted = if repair {
+                vec![
+                    (expected[0].clone(), true),
+                    (expected[1].clone(), true),
+                    (expected[2].clone(), false),
+                ]
+            } else {
+                vec![(expected[2].clone(), false)]
+            };
+            assert_eq!(frames, wanted, "repair={repair}");
+        }
+    }
+
+    #[test]
+    fn afsk_1200_fir_recovers_out_of_band_interference() {
+        let frame = b"\x82\xa0\xa4\xa6\x40\x40\x60\x9c\x60\x86\x82\x98\x98\x61\x03\xf0fir-test";
+        let signal = modulate(frame, Speed::Afsk1200, 44100, 300, 100, 0.1);
+        let mut fir = FirReceiver::new(44100);
+        let mut demod = Demodulator::new(Speed::Afsk1200, 44100);
+        let (mut fir_frames, mut improved) = (Vec::new(), Vec::new());
+        for (i, sample) in signal.into_iter().enumerate() {
+            let noise = 0.4 * (TAU * 850.0 * i as f64 / 44100.0).sin() as f32;
+            fir_frames.extend(fir.push(f64::from(sample + noise)).map(|frame| frame.bytes));
+            improved.extend(demod.push(sample + noise));
+        }
+        assert_eq!(fir_frames, [frame.to_vec()]);
+        assert_eq!(improved, [frame.to_vec()]);
+        assert_eq!(demod.stats.repaired_frames, 0);
+    }
+
+    #[test]
+    fn afsk_1200_diversity_recovers_interfered_frame_once() {
+        let frame = b"\x82\xa0\xa4\xa6\x40\x40\x60\x9c\x60\x86\x82\x98\x98\x61\x03\xf0noise-test";
+        let samples = modulate(frame, Speed::Afsk1200, 44100, 300, 100, 0.15);
+        let mut state = 13_u32;
+        let mut baseline = Demodulator::new(Speed::Afsk1200, 44100);
+        baseline.diversity = None;
+        baseline.fir_receiver = None;
+        let mut demod = Demodulator::new(Speed::Afsk1200, 44100);
+        let mut baseline_frames = Vec::new();
+        let mut frames = Vec::new();
+        for (i, sample) in samples.into_iter().enumerate() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let noise = (state as f32 / u32::MAX as f32 * 2.0 - 1.0) * 0.15
+                + 0.1 * (TAU * 900.0 * i as f64 / 44100.0).sin() as f32;
+            if let Some(decoded) = baseline.push(sample + noise) {
+                baseline_frames.push(decoded);
+            }
+            if let Some(decoded) = demod.push(sample + noise) {
+                frames.push(decoded);
+            }
+        }
+        assert!(baseline_frames.is_empty());
+        assert_eq!(frames, [frame.to_vec()]);
+    }
+
+    #[test]
+    fn afsk_1200_diversity_does_not_duplicate_clean_frames() {
+        let frame = b"\x82\xa0\xa4\xa6\x40\x40\x60\x9c\x60\x86\x82\x98\x98\x61\x03\xf0repeat";
+        for sample_rate in [8000, 11025, 22050, 44100, 48000, 96000] {
+            for format in [TxFormat::Ax25, TxFormat::Il2pCrc] {
+                let settings = Settings {
+                    tx_format: format,
+                    tx_tail_ms: 50,
+                    ..Settings::default()
+                };
+                let samples = modulate_packet(frame, &settings, sample_rate).unwrap();
+                for filter in [RxFilter::Off, RxFilter::Sharp] {
+                    let mut demod = Demodulator::new(Speed::Afsk1200, sample_rate);
+                    demod.set_rx_filter(filter);
+                    let frames: Vec<_> = samples
+                        .iter()
+                        .chain(&samples)
+                        .filter_map(|&sample| demod.push(sample))
+                        .collect();
+                    assert_eq!(
+                        frames,
+                        [frame.to_vec(), frame.to_vec()],
+                        "{sample_rate}, {format:?}, {filter:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn custom_filter_changes_response_and_survives_decoder_reset() {

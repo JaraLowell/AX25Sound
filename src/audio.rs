@@ -5,6 +5,7 @@ use cpal::{
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use crossbeam_queue::ArrayQueue;
+use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -66,6 +67,156 @@ pub struct Audio {
     pub errors: Receiver<String>,
     pub health: Arc<Health>,
     pub playback: Arc<Playback>,
+}
+
+pub struct Listen {
+    _input: Stream,
+    _output: Stream,
+    errors: Receiver<String>,
+    health: Arc<Health>,
+    pub output_name: String,
+}
+
+impl Listen {
+    pub fn open(settings: &Settings) -> Result<Self> {
+        let input = select_device(&settings.input_device, true)?;
+        let output = select_device(&None, false)?;
+        let input_config = input.default_input_config()?;
+        let output_config = output.default_output_config()?;
+        if settings.input_channel >= usize::from(input_config.channels()) {
+            bail!("Selected input channel is unavailable on this device");
+        }
+        let input_rate = input_config.sample_rate().0;
+        let output_rate = output_config.sample_rate().0;
+        if !(8000..=192_000).contains(&input_rate) || !(8000..=192_000).contains(&output_rate) {
+            bail!("Listen sample rates must be between 8000 and 192000 Hz");
+        }
+        let output_name = output.name()?;
+        let (sender, receiver) = bounded(32);
+        let (errors_tx, errors) = bounded(8);
+        let health = Arc::new(Health::default());
+        let capture = match input_config.sample_format() {
+            SampleFormat::F32 => input_stream::<f32>,
+            SampleFormat::I16 => input_stream::<i16>,
+            SampleFormat::U16 => input_stream::<u16>,
+            format => bail!("Unsupported Listen input format: {format:?}"),
+        }(
+            &input,
+            &input_config.into(),
+            settings.input_channel,
+            sender,
+            errors_tx.clone(),
+            health.clone(),
+        )?;
+        let playback = match output_config.sample_format() {
+            SampleFormat::F32 => listen_output::<f32>,
+            SampleFormat::I16 => listen_output::<i16>,
+            SampleFormat::U16 => listen_output::<u16>,
+            format => bail!("Unsupported Listen output format: {format:?}"),
+        }(
+            &output,
+            &output_config.into(),
+            receiver,
+            input_rate,
+            errors_tx,
+            health.clone(),
+        )?;
+        playback.play().context("Cannot start Listen playback")?;
+        capture.play().context("Cannot start Listen capture")?;
+        Ok(Self {
+            _input: capture,
+            _output: playback,
+            errors,
+            health,
+            output_name,
+        })
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.errors.try_recv().ok().or_else(|| {
+            if self.health.failed.load(Ordering::Acquire) {
+                Some("Listen audio stream failed".to_owned())
+            } else if self.health.dropped_input.load(Ordering::Relaxed) != 0 {
+                Some(
+                    "Listen capture overflowed; playback stopped. Check audio device load."
+                        .to_owned(),
+                )
+            } else {
+                None
+            }
+        })
+    }
+}
+
+struct ListenBuffer {
+    samples: VecDeque<f32>,
+    position: f64,
+    step: f64,
+    limit: usize,
+}
+
+impl ListenBuffer {
+    fn new(input_rate: u32, output_rate: u32) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(input_rate as usize / 5 + BLOCK),
+            position: 0.0,
+            step: f64::from(input_rate) / f64::from(output_rate),
+            limit: input_rate as usize / 5,
+        }
+    }
+
+    fn append(&mut self, block: Vec<f32>) {
+        self.samples.extend(block);
+        if self.samples.len() > self.limit {
+            self.samples.drain(..self.samples.len() - self.limit);
+            self.position = 0.0;
+        }
+    }
+
+    fn next(&mut self) -> f32 {
+        let index = self.position as usize;
+        if index + 1 >= self.samples.len() {
+            return 0.0;
+        }
+        let fraction = (self.position - index as f64) as f32;
+        let sample = self.samples[index] * (1.0 - fraction) + self.samples[index + 1] * fraction;
+        self.position += self.step;
+        let consumed = (self.position as usize).min(self.samples.len() - 1);
+        self.samples.drain(..consumed);
+        self.position -= consumed as f64;
+        sample
+    }
+}
+
+fn listen_output<T>(
+    device: &Device,
+    config: &StreamConfig,
+    input: Receiver<Vec<f32>>,
+    input_rate: u32,
+    errors: Sender<String>,
+    health: Arc<Health>,
+) -> Result<Stream>
+where
+    T: SizedSample + cpal::FromSample<f32>,
+{
+    let channels = usize::from(config.channels);
+    let mut buffer = ListenBuffer::new(input_rate, config.sample_rate.0);
+    Ok(device.build_output_stream(
+        config,
+        move |data: &mut [T], _| {
+            for block in input.try_iter().take(32) {
+                buffer.append(block);
+            }
+            for frame in data.chunks_exact_mut(channels) {
+                frame.fill(T::from_sample(buffer.next()));
+            }
+        },
+        move |error| {
+            health.failed.store(true, Ordering::Release);
+            let _ = errors.try_send(format!("Listen output failed: {error}"));
+        },
+        None,
+    )?)
 }
 
 fn select_device(name: &Option<String>, input: bool) -> Result<Device> {
@@ -295,4 +446,58 @@ where
         },
         None,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_resamples_across_input_blocks() {
+        for (input_rate, output_rate) in [(44100, 48000), (48000, 44100), (96000, 8000)] {
+            let mut buffer = ListenBuffer::new(input_rate, output_rate);
+            assert_eq!(buffer.next(), 0.0);
+            buffer.append((0..50).map(|i| i as f32).collect());
+            let step = f64::from(input_rate) / f64::from(output_rate);
+            let count = (40.0 / step) as usize;
+            for i in 0..count {
+                assert!((buffer.next() - (i as f64 * step) as f32).abs() < 0.001);
+            }
+            buffer.append((50..100).map(|i| i as f32).collect());
+            for i in count..(90.0 / step) as usize {
+                assert!((buffer.next() - (i as f64 * step) as f32).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn listen_bounds_backlog_and_outputs_silence_on_starvation() {
+        let mut buffer = ListenBuffer::new(8000, 8000);
+        buffer.append(vec![0.25; 2400]);
+        assert_eq!(buffer.samples.len(), 1600);
+        for _ in 0..1599 {
+            assert_eq!(buffer.next(), 0.25);
+        }
+        for _ in 0..100 {
+            assert_eq!(buffer.next(), 0.0);
+        }
+        buffer.append(vec![0.25; 100]);
+        assert_eq!(buffer.next(), 0.25);
+    }
+
+    #[test]
+    #[ignore = "requires AX25_TEST_INPUT virtual audio and a default playback device"]
+    fn listen_opens_and_closes_without_modem_or_ptt() {
+        let input = std::env::var("AX25_TEST_INPUT").unwrap();
+        assert!(input.starts_with("CABLE-"));
+        let listen = Listen::open(&Settings {
+            input_device: Some(input),
+            ..Settings::default()
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(listen.error().is_none());
+        assert!(!listen.output_name.is_empty());
+        drop(listen);
+    }
 }
