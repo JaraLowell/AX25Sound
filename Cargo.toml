@@ -1,6 +1,6 @@
 [package]
 name = "AX25Sound"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 description = "Native sound-card AX.25 packet modem with KISS TCP and a waterfall"
 license = "MIT"
