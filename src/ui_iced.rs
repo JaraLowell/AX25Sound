@@ -1,12 +1,12 @@
 use crate::{
     audio,
-    engine::{Engine, FrameDirection, Monitor, SPECTRUM_BINS, SPECTRUM_HZ, SharedMonitor},
+    engine::{Engine, FrameDirection, Monitor, SPECTRUM_HZ, SharedMonitor},
     waterfall::{PLOT_BACKGROUND, ROWS, Waterfall},
 };
 use anyhow::Context;
 use ax25sound::config::{CustomFilter, PttLine, RxFilter, Settings, Speed, TxFormat};
 use iced::{
-    Color, ContentFit, Element, Length, Rectangle, Subscription, Task, Theme,
+    Color, ContentFit, Element, Length, Subscription, Task, Theme,
     advanced::{
         Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
         widget::{Operation, Tree},
@@ -1275,12 +1275,6 @@ fn waterfall_panel<'a>(
                     .width(Length::Fill)
                     .height(height)
                     .content_fit(ContentFit::Fill)
-                    .crop(Rectangle {
-                        x: 0,
-                        y: rows.start as u32,
-                        width: SPECTRUM_BINS as u32,
-                        height: rows.len() as u32,
-                    })
                     .into(),
                 None => Space::new().height(height).into(),
             }
@@ -1452,6 +1446,7 @@ impl canvas::Program<Message> for Markers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::Rectangle;
     use iced::advanced::renderer::{Headless, Renderer as _};
 
     #[test]
@@ -1647,6 +1642,95 @@ mod tests {
             (200, 100.0),
         ] {
             assert_eq!(input_meter_x(level, 100.0), expected);
+        }
+    }
+
+    #[test]
+    fn software_waterfall_does_not_draw_outside_scrolling_rows() {
+        let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            iced::Font::default(),
+            TEXT_SIZE.into(),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let settings = Settings::default();
+        let mut monitor = Monitor::default();
+        let mut waterfall = Waterfall::new();
+        let width = 988_u32;
+        let viewport = Rectangle::with_size(iced::Size::new(width as f32, 180.0));
+        for sequence in 1..=151 {
+            monitor.spectrum_sequence = sequence;
+            monitor.spectrum.fill(0.0);
+            waterfall.update(&settings, &monitor, -65.0);
+            if ![1, 2, 9, 10, 11, 15, 139, 140, 141, 151].contains(&sequence) {
+                continue;
+            }
+            let mut panel = waterfall_panel(&waterfall, &settings, &monitor);
+            let mut tree = Tree::new(panel.as_widget());
+            let node = panel.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+            );
+            let layout = Layout::new(&node);
+            let plot = layout.child(0).child(1).bounds();
+            renderer.reset(viewport);
+            panel.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &Theme::Dark,
+                &renderer::Style::default(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let pixels = renderer.screenshot(iced::Size::new(width, 180), 1.0, Color::BLACK);
+            let x = width as usize / 2;
+            for row in 0..ROWS {
+                let i = (((plot.y as usize) + row) * width as usize + x) * 4;
+                let pixel = &pixels[i..i + 3];
+                if row < (sequence as usize).min(ROWS) {
+                    assert!(
+                        pixel[0] > 200,
+                        "sequence={sequence}, row={row}, pixel={pixel:?}"
+                    );
+                } else {
+                    assert!(
+                        pixel[0] < 20,
+                        "sequence={sequence}, row={row}, pixel={pixel:?}"
+                    );
+                }
+            }
+            for y in [
+                plot.y as usize - 2,
+                (plot.y as usize) + ROWS,
+                (plot.y as usize) + ROWS + 2,
+            ] {
+                let i = (y * width as usize + x) * 4;
+                let pixel = &pixels[i..i + 3];
+                assert!(pixel[0] < 20, "sequence={sequence}, y={y}, pixel={pixel:?}");
+            }
+            for scale in [1.25_f32, 1.5, 2.0] {
+                let physical_width = (width as f32 * scale) as u32;
+                let physical_height = (180.0 * scale) as u32;
+                let pixels = renderer.screenshot(
+                    iced::Size::new(physical_width, physical_height),
+                    scale,
+                    Color::BLACK,
+                );
+                let x = physical_width as usize / 2;
+                for y in [
+                    ((plot.y - 2.0) * scale) as usize,
+                    ((plot.y + ROWS as f32 + 2.0) * scale) as usize,
+                ] {
+                    let i = (y * physical_width as usize + x) * 4;
+                    let pixel = &pixels[i..i + 3];
+                    assert!(
+                        pixel[0] < 20,
+                        "sequence={sequence}, scale={scale}, y={y}, pixel={pixel:?}"
+                    );
+                }
+            }
         }
     }
 

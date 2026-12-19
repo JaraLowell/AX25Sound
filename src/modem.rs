@@ -236,6 +236,14 @@ fn decode_hdlc(bits: &[bool], flip: Option<RawFlip>) -> Result<Vec<u8>, FrameErr
 }
 
 pub fn ax25_addresses(frame: &[u8]) -> Option<&[[u8; 7]]> {
+    parse_ax25_addresses(frame, false)
+}
+
+pub fn ax25_addresses_with_empty_destination(frame: &[u8]) -> Option<&[[u8; 7]]> {
+    parse_ax25_addresses(frame, true)
+}
+
+fn parse_ax25_addresses(frame: &[u8], allow_empty_destination: bool) -> Option<&[[u8; 7]]> {
     let end = frame.iter().position(|byte| byte & 1 != 0).map(|i| i + 1)?;
     if !(14..=70).contains(&end) || end % 7 != 0 || frame.len() <= end {
         return None;
@@ -243,7 +251,12 @@ pub fn ax25_addresses(frame: &[u8]) -> Option<&[[u8; 7]]> {
     let addresses = frame[..end].as_chunks::<7>().0;
     addresses
         .iter()
-        .all(|address| {
+        .enumerate()
+        .all(|(index, address)| {
+            if allow_empty_destination && index == 0 && address[..6].iter().all(|&b| b == b' ' << 1)
+            {
+                return true;
+            }
             address[..6].iter().enumerate().all(|(i, byte)| {
                 let ch = byte >> 1;
                 ch.is_ascii_uppercase() || ch.is_ascii_digit() || (i != 0 && ch == b' ')

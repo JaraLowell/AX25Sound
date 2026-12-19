@@ -25,7 +25,11 @@ fn test_port(value: &str) -> Result<u16> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
-    Run { test_port: Option<u16>, start: bool },
+    Run {
+        test_port: Option<u16>,
+        start: bool,
+        ui_gpu: bool,
+    },
     ListDevices,
     Help,
 }
@@ -33,10 +37,12 @@ enum Action {
 fn parse_args(args: &[String]) -> Result<Action> {
     let mut port = None;
     let mut start = false;
+    let mut ui_gpu = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "-startmodem" | "--startmodem" if !start => start = true,
+            "-uigpu" | "--uigpu" if !ui_gpu => ui_gpu = true,
             "--test-instance" if port.is_none() => {
                 port = Some(8002);
                 if let Some(value) = args.get(index + 1)
@@ -55,13 +61,41 @@ fn parse_args(args: &[String]) -> Result<Action> {
     Ok(Action::Run {
         test_port: port,
         start,
+        ui_gpu,
     })
+}
+
+fn select_renderer(ui_gpu: bool, args: &[String]) -> Result<()> {
+    let backend = if ui_gpu { "wgpu" } else { "tiny-skia" };
+    if std::env::var_os("ICED_BACKEND").as_deref() == Some(std::ffi::OsStr::new(backend)) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        // Windows environment operations are thread-safe.
+        unsafe { std::env::set_var("ICED_BACKEND", backend) };
+        let _ = args;
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(std::env::current_exe()?)
+            .args(args)
+            .env("ICED_BACKEND", backend)
+            .exec();
+        Err(error).context("Failed to start with the selected UI renderer")
+    }
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (test_port, start) = match parse_args(&args)? {
-        Action::Run { test_port, start } => (test_port, start),
+    let (test_port, start, ui_gpu) = match parse_args(&args)? {
+        Action::Run {
+            test_port,
+            start,
+            ui_gpu,
+        } => (test_port, start, ui_gpu),
         Action::ListDevices => {
             let devices = audio::devices()?;
             println!("Input audio:\n  System default");
@@ -80,11 +114,12 @@ fn main() -> Result<()> {
         }
         Action::Help => {
             println!(
-                "AX25Sound\n  (no arguments)           Open the native modem UI\n  -startmodem              Start with saved settings\n  --test-instance [port]   Open an experimental instance (default TCP 8002)\n  --list-devices           List audio devices and serial PTT ports\n  --help                   Show help\n\nKISS TCP: 127.0.0.1:8001, port 0. Starting the modem permits transmission\nwhen a KISS application supplies a frame."
+                "AX25Sound\n  (no arguments)           Open the UI with software rendering\n  -uigpu                   Use GPU rendering instead\n  -startmodem              Start with saved settings\n  --test-instance [port]   Open an experimental instance (default TCP 8002)\n  --list-devices           List audio devices and serial PTT ports\n  --help                   Show help\n\nKISS TCP: 127.0.0.1:8001, port 0. Starting the modem permits transmission\nwhen a KISS application supplies a frame."
             );
             return Ok(());
         }
     };
+    select_renderer(ui_gpu, &args)?;
     let mut path = settings_path()?;
     if let Some(port) = test_port {
         if port == 8002 {
@@ -119,10 +154,40 @@ mod tests {
                 parse_args(&args.into_iter().map(String::from).collect::<Vec<_>>()).unwrap(),
                 Action::Run {
                     test_port: Some(8003),
-                    start: true
+                    start: true,
+                    ui_gpu: false,
                 }
             );
         }
         assert!(parse_args(&["-startmodem".into(), "-startmodem".into()]).is_err());
+    }
+
+    #[test]
+    fn gpu_flag_is_optional_and_combines_with_existing_flags() {
+        let parse = |args: &[&str]| {
+            parse_args(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            parse(&[]).unwrap(),
+            Action::Run {
+                test_port: None,
+                start: false,
+                ui_gpu: false
+            }
+        );
+        for args in [
+            vec!["-uigpu", "--test-instance", "8003", "-startmodem"],
+            vec!["--test-instance", "8003", "--startmodem", "--uigpu"],
+        ] {
+            assert_eq!(
+                parse(&args).unwrap(),
+                Action::Run {
+                    test_port: Some(8003),
+                    start: true,
+                    ui_gpu: true
+                }
+            );
+        }
+        assert!(parse(&["-uigpu", "--uigpu"]).is_err());
     }
 }

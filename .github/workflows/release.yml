@@ -57,7 +57,7 @@ jobs:
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path "target/${{ matrix.target }}/release/AX25Sound.exe", "README.md" -DestinationPath "${{ matrix.asset }}.zip"
+        run: Compress-Archive -Path "target/${{ matrix.target }}/release/AX25Sound.exe", "AX25Sound-low-memory.cmd", "README.md" -DestinationPath "${{ matrix.asset }}.zip"
       - name: Package Linux and macOS
         if: runner.os != 'Windows'
         run: zip -j "${{ matrix.asset }}.zip" "target/${{ matrix.target }}/release/AX25Sound" README.md

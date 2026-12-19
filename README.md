@@ -21,6 +21,9 @@ waterfall display. This is an original implementation.
   receptions. These additional paths run only in AFSK 1200, in the existing
   receive thread.
 - Bidirectional **KISS TCP at `127.0.0.1:8001`, KISS port 0**.
+  Received frames with an unrecognized AX.25 address header remain visible in
+  the modem log but are not forwarded to KISS. A valid source with a blank
+  destination is allowed; the information field is not filtered.
 - Native UI with input/output device selection, audio-channel selection, serial
   RTS/DTR PTT, polarity, TX level, and a live 0-5.5 kHz waterfall with tone markers.
 - Half-duplex p-persistent CSMA with tone/timing DCD, configurable threshold, TX delay/tail,
@@ -101,6 +104,19 @@ macOS do not open a separate terminal when launched from a desktop environment.
 To build a standalone executable, use `cargo build --release`; `AX25Sound.exe`
 on Windows or `AX25Sound` on Linux and macOS is in Cargo's `target` release
 directory. No Python or browser runtime is needed.
+
+### Display renderer
+
+The default is iced's software renderer, which can use less memory but may use
+more CPU, especially with the waterfall enabled. Launch with `-uigpu` (or
+`--uigpu`) to use GPU rendering instead. The option combines with
+`-startmodem` and `--test-instance`, and does not change saved modem settings.
+GPU mode requires a working GPU renderer; an initialization failure is reported
+rather than silently switching modes. Renderer selection overrides
+`ICED_BACKEND` for this process.
+
+The existing Windows `AX25Sound-low-memory.cmd` remains usable; software
+rendering is now also the default when starting `AX25Sound.exe` directly.
 
 To start the modem automatically with previously saved settings, launch
 `AX25Sound.exe -startmodem` (or `cargo run -- -startmodem` for a debug build).

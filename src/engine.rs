@@ -4,7 +4,7 @@ use ax25sound::{
     config::{PttLine, RxFilter, Settings, Speed, TxFormat},
     dcd::DcdDetector,
     kiss::{Command, Server},
-    modem::{Demodulator, ax25_addresses, modulate_packet},
+    modem::{Demodulator, ax25_addresses_with_empty_destination, modulate_packet},
 };
 use crossbeam_channel::Receiver;
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
@@ -242,6 +242,40 @@ impl Monitor {
         self.push_message(frame_ascii(frame, direction), Some(direction));
     }
 
+    fn received_frame(
+        &mut self,
+        server: &mut Server,
+        frame: &[u8],
+        format: TxFormat,
+        repaired: bool,
+        levels: (f32, f32),
+        messages: &mut Vec<String>,
+    ) {
+        let recognized = ax25_addresses_with_empty_destination(frame).is_some();
+        if recognized {
+            server.broadcast(frame, messages);
+        }
+        self.rx_frames += 1;
+        self.message(format!(
+            "RX {}{} {} bytes {} | audio level avg {} / peak {} (0-30, 100 ms)",
+            format.label(),
+            if repaired {
+                " [single-bit repaired]"
+            } else {
+                ""
+            },
+            frame.len(),
+            if recognized {
+                "-> KISS port 0"
+            } else {
+                "[unrecognized AX.25 header; not sent to KISS]"
+            },
+            packet_audio_level(levels.0),
+            packet_audio_level(levels.1)
+        ));
+        self.frame(frame, FrameDirection::Rx);
+    }
+
     fn push_message(&mut self, message: impl Into<String>, direction: Option<FrameDirection>) {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -279,7 +313,7 @@ fn monitor_address(address: &[u8; 7]) -> String {
 
 fn frame_ascii(frame: &[u8], direction: FrameDirection) -> String {
     let direction = direction.label();
-    let (mut text, body) = if let Some(addresses) = ax25_addresses(frame) {
+    let (mut text, body) = if let Some(addresses) = ax25_addresses_with_empty_destination(frame) {
         let mut route = format!(
             "{}>{}",
             monitor_address(&addresses[1]),
@@ -618,22 +652,15 @@ impl Worker {
                     .rx_audio
                     .levels()
                     .expect("received frames have audio samples");
-                self.server.broadcast(&frame, messages);
                 let mut state = self.monitor.lock().expect("monitor poisoned");
-                state.rx_frames += 1;
-                state.message(format!(
-                    "RX {}{} {} bytes -> KISS port 0 | audio level avg {} / peak {} (0-30, 100 ms)",
-                    self.demod.last_format.label(),
-                    if self.demod.last_repaired {
-                        " [single-bit repaired]"
-                    } else {
-                        ""
-                    },
-                    frame.len(),
-                    packet_audio_level(average),
-                    packet_audio_level(peak)
-                ));
-                state.frame(&frame, FrameDirection::Rx);
+                state.received_frame(
+                    &mut self.server,
+                    &frame,
+                    self.demod.last_format,
+                    self.demod.last_repaired,
+                    (average, peak),
+                    messages,
+                );
             }
         }
         if quality >= f32::from(threshold) {
@@ -1002,6 +1029,7 @@ fn estimate_afsk_offset(power: &[f32], sample_rate: u32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::Read, net::TcpStream};
 
     #[test]
     fn input_level_uses_two_second_peak_to_peak_range() {
@@ -1048,6 +1076,99 @@ mod tests {
         assert_eq!(
             frame_ascii(b"\0\n", FrameDirection::Tx),
             r"TX raw ASCII (unrecognized AX.25 header): \x00\n"
+        );
+    }
+
+    #[test]
+    fn received_frames_filter_unrecognized_headers_before_kiss() {
+        let address = |call: &str, last: bool| {
+            let mut result = [b' ' << 1; 7];
+            for (slot, byte) in result.iter_mut().zip(call.bytes()) {
+                *slot = byte << 1;
+            }
+            result[6] = 0x60 | u8::from(last);
+            result
+        };
+        let make_frame = |destination: &str, source: &str, body: &[u8]| {
+            [
+                address(destination, false).as_slice(),
+                address(source, true).as_slice(),
+                body,
+            ]
+            .concat()
+        };
+        let mut server = Server::bind_address("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut messages = Vec::new();
+        let mut commands = Vec::new();
+        server.poll(&mut commands, &mut messages).unwrap();
+        assert_eq!(server.client_count(), 1);
+        let mut monitor = Monitor::default();
+        let malformed = [
+            vec![0xa4, 0xee, 0x84],
+            make_frame("APRS", "", b"\x03\xf0"),
+            make_frame("APRS", "N0CALL", b""),
+        ];
+        for frame in &malformed {
+            monitor.received_frame(
+                &mut server,
+                frame,
+                TxFormat::Ax25,
+                false,
+                (0.0, 0.0),
+                &mut messages,
+            );
+        }
+        server.poll(&mut commands, &mut messages).unwrap();
+        let error = client.read(&mut [0; 1]).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        assert_eq!(monitor.rx_frames, 3);
+        assert!(
+            monitor
+                .log
+                .iter()
+                .any(|entry| entry.text.contains("not sent to KISS"))
+        );
+        assert!(
+            monitor
+                .log
+                .iter()
+                .any(|entry| entry.text.contains("unrecognized AX.25 header"))
+        );
+
+        let valid = [
+            make_frame("APRS", "N0CALL", b"\x03\xf0hello\xc0\xdb"),
+            make_frame("", "N0CALL", b"\x2f"),
+        ];
+        for frame in &valid {
+            monitor.received_frame(
+                &mut server,
+                frame,
+                TxFormat::Ax25,
+                false,
+                (0.0, 0.0),
+                &mut messages,
+            );
+        }
+        server.poll(&mut commands, &mut messages).unwrap();
+        let expected: Vec<_> = valid
+            .iter()
+            .flat_map(|frame| ax25sound::kiss::encode(frame))
+            .collect();
+        let mut received = vec![0; expected.len()];
+        client.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+        assert!(
+            monitor
+                .log
+                .iter()
+                .any(|entry| entry.text.contains("RX N0CALL>:"))
         );
     }
 

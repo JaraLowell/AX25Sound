@@ -12,6 +12,7 @@ pub const PLOT_BACKGROUND: Color = Color::from_rgb8(BACKGROUND[0], BACKGROUND[1]
 pub struct Waterfall {
     pixels: Vec<u8>,
     strips: [Option<image::Handle>; ROWS / STRIP_ROWS],
+    split_strips: [Option<image::Handle>; 2],
     first_row: usize,
     sequence: u64,
 }
@@ -21,6 +22,7 @@ impl Waterfall {
         Self {
             pixels: BACKGROUND.repeat(SPECTRUM_BINS * ROWS),
             strips: Default::default(),
+            split_strips: Default::default(),
             first_row: 0,
             sequence: 0,
         }
@@ -31,6 +33,7 @@ impl Waterfall {
             pixel.copy_from_slice(&BACKGROUND);
         }
         self.strips.fill(None);
+        self.split_strips.fill(None);
         self.first_row = 0;
         self.sequence = sequence;
     }
@@ -57,6 +60,27 @@ impl Waterfall {
             STRIP_ROWS as u32,
             self.pixels[index * bytes..(index + 1) * bytes].to_vec(),
         ));
+        let split = self.first_row % STRIP_ROWS;
+        if split == 0 {
+            self.split_strips.fill(None);
+        } else {
+            // Cropped image widgets can leak outside their bounds in the software renderer.
+            let start = index * bytes;
+            let middle = start + split * ROW_BYTES;
+            let end = start + bytes;
+            self.split_strips = [
+                Some(image::Handle::from_rgba(
+                    SPECTRUM_BINS as u32,
+                    (STRIP_ROWS - split) as u32,
+                    self.pixels[middle..end].to_vec(),
+                )),
+                Some(image::Handle::from_rgba(
+                    SPECTRUM_BINS as u32,
+                    split as u32,
+                    self.pixels[start..middle].to_vec(),
+                )),
+            ];
+        }
     }
 
     pub fn has_history(&self) -> bool {
@@ -74,7 +98,14 @@ impl Waterfall {
             let start = row % STRIP_ROWS;
             let count = (STRIP_ROWS - start).min(ROWS - age);
             age += count;
-            Some((self.strips[row / STRIP_ROWS].as_ref(), start..start + count))
+            let strip = if start != 0 {
+                self.split_strips[0].as_ref()
+            } else if count < STRIP_ROWS {
+                self.split_strips[1].as_ref()
+            } else {
+                self.strips[row / STRIP_ROWS].as_ref()
+            };
+            Some((strip, 0..count))
         })
     }
 }
