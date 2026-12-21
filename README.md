@@ -39,15 +39,19 @@ waterfall display. This is an original implementation.
   Select the desired system default before enabling Listen. Check routing to
   avoid acoustic feedback or sending monitored audio to a radio's VOX input.
 
-### Experimental AFSK test instance
+### Experimental AFSK modes
 
 The 600 and 2400 bps AFSK modes are experimental. Both exchanged AX.25
 packets in each direction with UZ7HO SoundModem over virtual audio cables;
-further testing under real radio conditions is needed. They are available
-only in a separate test instance, which uses KISS TCP `127.0.0.1:8002` and its own
-`test-settings.json`; the normal instance remains on port 8001 and keeps its
-own settings. To avoid replacing a running debug executable, build it in a
-separate target directory:
+they have not yet been field tested. They are available in the normal instance
+on KISS TCP port 8001, and the log warns when either mode is selected or
+restored from settings. The 2400 bps mode requires an input sample rate of at
+least 22050 Hz, and the same minimum output rate when transmitting. The
+existing filter presets and custom receive filter are available.
+
+An optional separate test instance uses KISS TCP `127.0.0.1:8002` and its own
+`test-settings.json`. To avoid replacing a running debug executable, build it
+in a separate target directory:
 
 ```powershell
 cargo run --target-dir target\experimental -j 1 -- --test-instance
@@ -57,9 +61,7 @@ For a second test instance, use `--test-instance 8003` instead. Each test
 port has its own settings file. Port 8001 is reserved for the normal instance.
 Select explicit isolated virtual audio devices before starting. The test
 instance rejects serial PTT. Configure the peer modem on a different KISS
-port and use two virtual cables for bidirectional testing. The 2400 bps mode
-requires input and output sample rates of at least 22050 Hz. The existing
-filter presets and custom receive filter are available.
+port and use two virtual cables for bidirectional testing.
 
 **The goal is AX.25 radio packet reception**
 There is no 2400/4800 PSK or 9600 G3RUH mode. The focus is 300-baud HF AFSK
@@ -115,8 +117,8 @@ GPU mode requires a working GPU renderer; an initialization failure is reported
 rather than silently switching modes. Renderer selection overrides
 `ICED_BACKEND` for this process.
 
-The existing Windows `AX25Sound-low-memory.cmd` remains usable; software
-rendering is now also the default when starting `AX25Sound.exe` directly.
+Software rendering is the default when starting `AX25Sound.exe` directly, so
+no low-memory launcher is needed.
 
 To start the modem automatically with previously saved settings, launch
 `AX25Sound.exe -startmodem` (or `cargo run -- -startmodem` for a debug build).

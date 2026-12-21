@@ -236,6 +236,7 @@ impl App {
             } else {
                 "Ready."
             });
+        app.warn_experimental_speed();
         app.state = app.monitor.lock().expect("monitor poisoned").clone();
         if start {
             if missing_settings {
@@ -269,6 +270,18 @@ impl App {
             .expect("monitor poisoned")
             .message(format!("ERROR: {message}"));
         self.error = Some(message);
+    }
+
+    fn warn_experimental_speed(&self) {
+        if matches!(self.settings.speed, Speed::Afsk600 | Speed::Afsk2400) {
+            self.monitor
+                .lock()
+                .expect("monitor poisoned")
+                .message(format!(
+                    "WARNING: {} is experimental and has not yet been field tested.",
+                    self.settings.speed.label()
+                ));
+        }
     }
 
     fn refresh_devices(&mut self) {
@@ -447,10 +460,14 @@ impl App {
                 self.settings.serial_port = choice.value
             }
             Message::Speed(choice) if !self.state.running => {
+                let changed = self.settings.speed != choice.value;
                 self.settings.speed = choice.value;
                 if matches!(self.settings.rx_bandpass, RxFilter::Custom(_)) {
                     self.settings.rx_bandpass =
                         RxFilter::Custom(self.settings.custom_filters.get(choice.value));
+                }
+                if changed {
+                    self.warn_experimental_speed();
                 }
             }
             Message::Format(choice) if !self.state.running => {
@@ -644,14 +661,15 @@ impl App {
         .spacing(8)
         .align_y(iced::Alignment::Center);
 
-        let mut available_speeds = vec![Speed::Afsk1200, Speed::Afsk300];
-        if self.test_instance {
-            available_speeds.extend([Speed::Afsk600, Speed::Afsk2400]);
-        }
-        let speeds = available_speeds
-            .into_iter()
-            .map(|value| Choice::new(value, value.label()))
-            .collect::<Vec<_>>();
+        let speeds = [
+            Speed::Afsk1200,
+            Speed::Afsk300,
+            Speed::Afsk600,
+            Speed::Afsk2400,
+        ]
+        .into_iter()
+        .map(|value| Choice::new(value, value.label()))
+        .collect::<Vec<_>>();
         let formats = [TxFormat::Ax25, TxFormat::Il2pCrc]
             .into_iter()
             .map(|value| Choice::new(value, format!("TX {}", value.label())))
@@ -1448,6 +1466,46 @@ mod tests {
     use super::*;
     use iced::Rectangle;
     use iced::advanced::renderer::{Headless, Renderer as _};
+
+    #[test]
+    fn normal_instance_warns_when_experimental_speed_is_selected() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new(directory.path().join("settings.json"), 8001, false, false);
+        for speed in [Speed::Afsk600, Speed::Afsk2400] {
+            let _ = app.update(Message::Speed(Choice::new(speed, speed.label())));
+            assert_eq!(app.settings.speed, speed);
+            assert_eq!(app.kiss_port, 8001);
+            let log = &app.state.log.back().unwrap().text;
+            assert!(log.contains(speed.label()));
+            assert!(log.contains("experimental"));
+            assert!(log.contains("not yet been field tested"));
+        }
+        let log_len = app.state.log.len();
+        for speed in [Speed::Afsk300, Speed::Afsk1200] {
+            let _ = app.update(Message::Speed(Choice::new(speed, speed.label())));
+            assert_eq!(app.state.log.len(), log_len);
+        }
+    }
+
+    #[test]
+    fn normal_instance_warns_when_experimental_speed_is_restored() {
+        let directory = tempfile::tempdir().unwrap();
+        for speed in [Speed::Afsk600, Speed::Afsk2400] {
+            let path = directory.path().join(format!("{}.json", speed.baud()));
+            Settings {
+                speed,
+                ..Settings::default()
+            }
+            .save(&path)
+            .unwrap();
+            let app = App::new(path, 8001, false, false);
+            assert!(app.state.log.iter().any(|entry| {
+                entry.text.contains(speed.label())
+                    && entry.text.contains("experimental")
+                    && entry.text.contains("not yet been field tested")
+            }));
+        }
+    }
 
     #[test]
     fn custom_dialog_saves_only_valid_filters_for_selected_mode() {
