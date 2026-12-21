@@ -20,7 +20,8 @@ waterfall display. This is an original implementation.
   share the selected RX filter, validate frames normally, and suppress duplicate
   receptions. These additional paths run only in AFSK 1200, in the existing
   receive thread.
-- Bidirectional **KISS TCP at `127.0.0.1:8001`, KISS port 0**.
+- Bidirectional **KISS TCP at `127.0.0.1`**, configurable TCP port (default
+  `8001`), KISS port 0.
   Received frames with an unrecognized AX.25 address header remain visible in
   the modem log but are not forwarded to KISS. A valid source with a blank
   destination is allowed; the information field is not filtered.
@@ -44,7 +45,7 @@ waterfall display. This is an original implementation.
 The 600 and 2400 bps AFSK modes are experimental. Both exchanged AX.25
 packets in each direction with UZ7HO SoundModem over virtual audio cables;
 they have not yet been field tested. They are available in the normal instance
-on KISS TCP port 8001, and the log warns when either mode is selected or
+on the configured KISS TCP port, and the log warns when either mode is selected or
 restored from settings. The 2400 bps mode requires an input sample rate of at
 least 22050 Hz, and the same minimum output rate when transmitting. The
 existing filter presets and custom receive filter are available.
@@ -58,7 +59,8 @@ cargo run --target-dir target\experimental -j 1 -- --test-instance
 ```
 
 For a second test instance, use `--test-instance 8003` instead. Each test
-port has its own settings file. Port 8001 is reserved for the normal instance.
+port has its own settings file. The experimental instance's port is set by the
+command line, not the UI; its port cannot be 8001.
 Select explicit isolated virtual audio devices before starting. The test
 instance rejects serial PTT. Configure the peer modem on a different KISS
 port and use two virtual cables for bidirectional testing.
@@ -148,9 +150,13 @@ depend on system libraries. The macOS binaries are unsigned and not notarized.
    zero-based: 0 is usually left, 1 right. Input channels are not averaged;
    only the selected output channel carries audio. Choose the correct channel
    for your interface.
-4. Press **Start modem**. Connect your packet application to KISS TCP
-   `127.0.0.1`, port `8001`, channel/port `0`. The listener is available only
-   while the modem is running. It is intentionally not exposed to the LAN.
+4. Set the **KISS TCP** port in the top bar if needed (default `8001`, valid
+   range 1-65535). Stop the modem before changing it. Press **Start modem** and
+   connect your packet application to `127.0.0.1` using that TCP port and KISS
+   channel/port `0`. The listener is available only while the modem is running
+   and is not exposed to the LAN. For multiple running instances, choose a
+   different TCP port in each. Normal instances share the same saved settings;
+   the last instance to save determines the settings used on the next launch.
 5. Adjust radio receive audio to avoid clipping. The input meter measures
    received audio level, not channel occupancy. Start **DCD threshold** at 30%
    and check that idle hiss shows CLEAR while actual packets show BUSY, even
@@ -250,9 +256,10 @@ uses tone/timing quality rather than comparing their volumes.
   Software DCD still matters: half-duplex CSMA delays sending TX audio while
   the packet channel is busy; VOX only keys the radio once that audio starts.
 - In GPNG's modem settings, select **KISS over TCP**, host **127.0.0.1**,
-  TCP port **8001**, KISS port **0**. GPNG's existing KISS transport is compatible;
-  no client code changes are required. Its default TCP port may differ, so set
-  8001 explicitly. GPNG continues to own AX.25 connections and retries.
+  the configured TCP port (default **8001**), KISS port **0**. GPNG's existing
+  KISS transport is compatible; no client code changes are required. Its default
+  TCP port may differ, so set it explicitly. GPNG continues to own AX.25
+  connections and retries.
 - Start with **TX AX.25**. Select **TX IL2P+CRC** only when the modem at the
   other radio supports that format, including the trailing CRC.
 

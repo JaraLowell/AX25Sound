@@ -114,7 +114,7 @@ fn main() -> Result<()> {
         }
         Action::Help => {
             println!(
-                "AX25Sound\n  (no arguments)           Open the UI with software rendering\n  -uigpu                   Use GPU rendering instead\n  -startmodem              Start with saved settings\n  --test-instance [port]   Open an experimental instance (default TCP 8002)\n  --list-devices           List audio devices and serial PTT ports\n  --help                   Show help\n\nKISS TCP: 127.0.0.1:8001, port 0. Starting the modem permits transmission\nwhen a KISS application supplies a frame."
+                "AX25Sound\n  (no arguments)           Open the UI with software rendering\n  -uigpu                   Use GPU rendering instead\n  -startmodem              Start with saved settings\n  --test-instance [port]   Open an experimental instance (default TCP 8002)\n  --list-devices           List audio devices and serial PTT ports\n  --help                   Show help\n\nKISS TCP: 127.0.0.1, configurable TCP port (default 8001), KISS port 0.\nStarting the modem permits transmission when a KISS application supplies a frame."
             );
             return Ok(());
         }

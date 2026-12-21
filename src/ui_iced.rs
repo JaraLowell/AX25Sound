@@ -137,6 +137,7 @@ enum Number {
     Persistence,
     Slot,
     Dcd,
+    KissPort,
 }
 
 #[derive(Debug, Clone)]
@@ -195,7 +196,7 @@ struct App {
     waterfall_floor: f32,
     error: Option<String>,
     expanded: bool,
-    numbers: [String; 7],
+    numbers: [String; 8],
     custom_dialog: Option<CustomDialog>,
 }
 
@@ -207,7 +208,10 @@ impl App {
             Ok(settings) => (settings, false, None),
             Err(error) => (Settings::default(), true, Some(format!("{error:#}"))),
         };
-        let numbers = Self::number_values(&settings);
+        let mut numbers = Self::number_values(&settings);
+        if test_instance {
+            numbers[Number::KissPort as usize] = kiss_port.to_string();
+        }
         let mut app = Self {
             settings,
             path,
@@ -251,7 +255,7 @@ impl App {
         app
     }
 
-    fn number_values(settings: &Settings) -> [String; 7] {
+    fn number_values(settings: &Settings) -> [String; 8] {
         [
             settings.input_channel.to_string(),
             settings.output_channel.to_string(),
@@ -260,6 +264,7 @@ impl App {
             settings.persistence.to_string(),
             settings.slot_ms.to_string(),
             settings.dcd_threshold.to_string(),
+            settings.kiss_port.to_string(),
         ]
     }
 
@@ -323,7 +328,12 @@ impl App {
             self.report(error);
             return;
         }
-        match Engine::start(self.settings.clone(), self.monitor.clone(), self.kiss_port) {
+        let port = if self.test_instance {
+            self.kiss_port
+        } else {
+            self.settings.kiss_port
+        };
+        match Engine::start(self.settings.clone(), self.monitor.clone(), port) {
             Ok(engine) => {
                 self.engine = Some(engine);
                 self.error = None;
@@ -343,6 +353,7 @@ impl App {
                 4 => number <= 255,
                 5 => (10..=2550).contains(&number),
                 6 => (5..=95).contains(&number),
+                7 => (1..=65535).contains(&number),
                 _ => false,
             })
         })
@@ -364,6 +375,9 @@ impl App {
             Number::Dcd if (5..=95).contains(&value) => {
                 self.settings.dcd_threshold = value as u8;
                 self.monitor.lock().expect("monitor poisoned").dcd_threshold = value as u8;
+            }
+            Number::KissPort if (1..=65535).contains(&value) && !self.test_instance => {
+                self.settings.kiss_port = value as u16;
             }
             _ => {}
         }
@@ -500,7 +514,8 @@ impl App {
                 self.monitor.lock().expect("monitor poisoned").dcd_threshold = value;
             }
             Message::Number(field, value)
-                if matches!(field, Number::Dcd) || !self.state.running =>
+                if (matches!(field, Number::Dcd) || !self.state.running)
+                    && !(matches!(field, Number::KissPort) && self.test_instance) =>
             {
                 if matches!(field, Number::InputChannel) {
                     self.listen = None;
@@ -656,7 +671,9 @@ impl App {
             } else {
                 Color::from_rgb8(150, 150, 150)
             }), "Packet-tone and symbol-timing carrier sense, independent of successful decoding. BUSY holds for 200 ms. DCD -- means unavailable (including half-duplex TX); missing or stale RX audio defers half-duplex TX. CLEAR is not permission to transmit: listen first. KISS full-duplex bypasses carrier sensing."),
-            text(format!("KISS TCP 127.0.0.1:{} | port 0", self.kiss_port)),
+            text("KISS TCP 127.0.0.1:"),
+            self.number_input(Number::KissPort, !running && !self.test_instance, 65),
+            text("| KISS port 0"),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
@@ -829,7 +846,7 @@ impl App {
             );
         }
         if !self.numbers_valid() {
-            content = content.push(text("Invalid number: channels 0-31; TX delay/tail 0-10000 ms; persistence 0-255; slot 10-2550 ms; DCD 5-95%.")
+            content = content.push(text("Invalid number: KISS TCP port 1-65535; channels 0-31; TX delay/tail 0-10000 ms; persistence 0-255; slot 10-2550 ms; DCD 5-95%.")
                             .color(Color::from_rgb8(255, 120, 120)));
         }
 
@@ -1466,6 +1483,51 @@ mod tests {
     use super::*;
     use iced::Rectangle;
     use iced::advanced::renderer::{Headless, Renderer as _};
+
+    #[test]
+    fn kiss_tcp_port_is_validated_saved_and_locked_when_running() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut app = App::new(path.clone(), 8001, false, false);
+        assert_eq!(app.numbers[Number::KissPort as usize], "8001");
+        for invalid in ["", "0", "65536", "abc"] {
+            let _ = app.update(Message::Number(Number::KissPort, invalid.into()));
+            assert!(!app.numbers_valid());
+            assert_eq!(app.settings.kiss_port, 8001);
+        }
+        let _ = app.update(Message::Number(Number::KissPort, "65535".into()));
+        assert!(app.numbers_valid());
+        assert!(app.save());
+        assert_eq!(Settings::load(&path).unwrap().kiss_port, 65535);
+        let mut restored = App::new(path, 8001, false, false);
+        assert_eq!(restored.numbers[Number::KissPort as usize], "65535");
+        restored.monitor.lock().unwrap().running = true;
+        let _ = restored.update(Message::Tick);
+        let _ = restored.update(Message::Number(Number::KissPort, "8003".into()));
+        assert_eq!(restored.settings.kiss_port, 65535);
+    }
+
+    #[test]
+    fn kiss_tcp_port_is_used_for_binding_and_test_instance_remains_fixed() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new(directory.path().join("normal.json"), 8001, false, false);
+        let _ = app.update(Message::Number(Number::KissPort, port.to_string()));
+        app.start();
+        assert!(
+            app.error
+                .as_deref()
+                .unwrap()
+                .contains(&format!("127.0.0.1:{port}"))
+        );
+        assert!(app.engine.is_none());
+
+        let mut test_app = App::new(directory.path().join("test.json"), 8002, true, false);
+        assert_eq!(test_app.numbers[Number::KissPort as usize], "8002");
+        let _ = test_app.update(Message::Number(Number::KissPort, "8003".into()));
+        assert_eq!(test_app.numbers[Number::KissPort as usize], "8002");
+    }
 
     #[test]
     fn normal_instance_warns_when_experimental_speed_is_selected() {

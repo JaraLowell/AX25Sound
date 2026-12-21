@@ -199,6 +199,7 @@ impl<'de> Deserialize<'de> for RxFilter {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub kiss_port: u16,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub input_channel: usize,
@@ -225,6 +226,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            kiss_port: 8001,
             input_device: None,
             output_device: None,
             input_channel: 0,
@@ -252,6 +254,9 @@ impl Default for Settings {
 
 impl Settings {
     pub fn validate(&self) -> Result<()> {
+        if self.kiss_port == 0 {
+            bail!("KISS TCP port must be between 1 and 65535");
+        }
         for speed in [
             Speed::Afsk300,
             Speed::Afsk600,
@@ -341,6 +346,19 @@ pub fn settings_path() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kiss_port_defaults_for_old_settings_and_round_trips() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.kiss_port, 8001);
+        settings.kiss_port = 65535;
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.kiss_port, 65535);
+        assert!(restored.validate().is_ok());
+        settings.kiss_port = 0;
+        assert!(settings.validate().is_err());
+    }
 
     #[test]
     fn custom_filters_round_trip_per_mode_and_validate_sample_rate() {
